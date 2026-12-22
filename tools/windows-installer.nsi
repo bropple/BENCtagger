@@ -21,6 +21,14 @@
 !include "LogicLib.nsh"
 !include "x64.nsh"
 
+; File splits a path at the separator of the machine it is compiled on, and
+; finds nothing when given the other kind.
+!ifdef NSIS_WIN32_MAKENSIS
+  !define S "\"
+!else
+  !define S "/"
+!endif
+
 !ifndef VERSION
   !define VERSION "dev"
 !endif
@@ -28,10 +36,7 @@
   !define SRCDIR "stage"
 !endif
 !ifndef ICONFILE
-  ; Relative to wherever makensis was invoked, which is the repository root.
-  ; Forward slashes: the compiler reads this on the build machine, which is
-  ; Linux, where a backslash is not a path separator and the error you get is
-  ; "can't open file" three macros deep.
+  ; tools/windows-installer.sh passes all of these in, absolute.
   !define ICONFILE "assets/icon/benctagger.ico"
 !endif
 !ifndef ARTDIR
@@ -92,9 +97,9 @@ VIAddVersionKey "LegalCopyright"  "MIT licensed; contains LGPL libraries - see N
 !define MUI_UNICON "${ICONFILE}"
 
 !define MUI_HEADERIMAGE
-!define MUI_HEADERIMAGE_BITMAP "${ARTDIR}/nsis-header.bmp"
+!define MUI_HEADERIMAGE_BITMAP "${ARTDIR}${S}nsis-header.bmp"
 !define MUI_HEADERIMAGE_RIGHT
-!define MUI_WELCOMEFINISHPAGE_BITMAP "${ARTDIR}/nsis-welcome.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${ARTDIR}${S}nsis-welcome.bmp"
 
 ; MUI_BGCOLOR is deliberately left alone. It would paint the header strip and
 ; the welcome page in the phosphor near-black, which is the look - and leave
@@ -115,7 +120,7 @@ VIAddVersionKey "LegalCopyright"  "MIT licensed; contains LGPL libraries - see N
 !define MUI_FINISHPAGE_LINK_LOCATION "https://github.com/bropple/BENCtagger"
 
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "${SRCDIR}/LICENSE"
+!insertmacro MUI_PAGE_LICENSE "${SRCDIR}${S}LICENSE"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -225,13 +230,13 @@ Section "BENCtagger (the program)" SEC_APP
   ; One executable. It carries its font, its icon, every licence text and its
   ; own ffmpeg inside itself, so there is no folder of libraries beside it and
   ; no way for it to stop working because a file went missing.
-  File "${SRCDIR}/benctagger.exe"
-  File "${SRCDIR}/README.md"
-  File "${SRCDIR}/ARCHITECTURE.md"
-  File "${SRCDIR}/LICENSE"
-  File "${SRCDIR}/NOTICE"
-  File "${SRCDIR}/BINARY-LICENCE.txt"
-  File /nonfatal "${SRCDIR}/ffmpeg-configure.txt"
+  File "${SRCDIR}${S}benctagger.exe"
+  File "${SRCDIR}${S}README.md"
+  File "${SRCDIR}${S}ARCHITECTURE.md"
+  File "${SRCDIR}${S}LICENSE"
+  File "${SRCDIR}${S}NOTICE"
+  File "${SRCDIR}${S}BINARY-LICENCE.txt"
+  File /nonfatal "${SRCDIR}${S}ffmpeg-configure.txt"
 
   ; The Start Menu entry starts in Music; the uninstaller starts where it
   ; lives. NSIS takes a shortcut's working directory from the last SetOutPath.
