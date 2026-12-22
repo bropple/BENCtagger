@@ -105,15 +105,44 @@ jobs:
       - name: Bundle
         run: |
           strip -x benctagger
-          TG_VERSION=0.0.0 tools/macos-app.sh benctagger BENCtagger.app
+          export TG_VERSION="$(tools/check-version.sh | sed -n 's/^  one version, everywhere: //p')"
+          tools/macos-app.sh benctagger BENCtagger.app
           BENCtagger.app/Contents/MacOS/BENCtagger --version
+      # dmgbuild writes the window's layout itself. Asking Finder to do it needs
+      # somebody logged in, and quietly does nothing without.
+      - name: Disk image
+        run: |
+          python3 -m venv /tmp/dmgvenv
+          /tmp/dmgvenv/bin/pip install -q dmgbuild
           mkdir -p dist
-          hdiutil create -volname BENCtagger -srcfolder BENCtagger.app -fs HFS+ -format UDZO \
+          DMGBUILD=/tmp/dmgvenv/bin/dmgbuild tools/macos-dmg.sh BENCtagger.app \
             "dist/benctagger-$(git rev-parse --short HEAD)-macos-arm64.dmg"
+      - name: The disk image is styled and what is in it runs
+        run: |
+          hdiutil attach dist/*.dmg -mountpoint /Volumes/BENCtagger
+          ls -la /Volumes/BENCtagger
+          test -f /Volumes/BENCtagger/.DS_Store
+          test -L /Volumes/BENCtagger/Applications
+          ls /Volumes/BENCtagger/.background*
+          codesign --verify --deep --strict /Volumes/BENCtagger/BENCtagger.app
+          /Volumes/BENCtagger/BENCtagger.app/Contents/MacOS/BENCtagger --version
+      - name: A picture of it
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          mkdir -p shots
+          open /Volumes/BENCtagger
+          sleep 8
+          screencapture -x shots/dmg.png
       - uses: actions/upload-artifact@v7
         with:
           name: benctagger-macos
           path: dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: screenshots-macos
+          path: shots/*
+          if-no-files-found: ignore
 
   windows:
     runs-on: windows-latest
@@ -133,6 +162,7 @@ jobs:
             mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-meson
             mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-curl
             mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-imagemagick
+            mingw-w64-ucrt-x86_64-nsis unzip
       - uses: actions/cache/restore@v6
         id: deps
         with:
@@ -161,7 +191,21 @@ jobs:
           ! objdump -p benctagger.exe | grep -iE 'DLL Name:.*(libgcc|libwinpthread|libstdc|msys-|avcodec|avformat|avutil|swscale|swresample|libtag|zlib|mp3lame|opus|vorbis|dav1d)'
       - run: make testmedia && make test
       - run: tools/package.sh windows-x86_64 "$(git rev-parse --short HEAD)"
+      - run: tools/windows-installer.sh "$(git rev-parse --short HEAD)"
+      - name: Install, upgrade, uninstall
+        shell: pwsh
+        run: tools/test-installer.ps1 (Get-Item dist/*-setup.exe).FullName
+      - name: Pictures of the installer
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: tools/shoot-installer.ps1 (Get-Item dist/*-setup.exe).FullName shots
       - uses: actions/upload-artifact@v7
         with:
           name: benctagger-windows
           path: dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: screenshots-windows
+          path: shots/*
+          if-no-files-found: ignore
