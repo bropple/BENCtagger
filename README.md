@@ -25,6 +25,9 @@ make
 * **Tab** goes to the next field, **Ctrl+S** saves, **Ctrl+Z** undoes. A label
   turns amber when its field differs from the file.
 * Several artists, composers or genres go in one field with semicolons between.
+* Click the cover to crop it: drag to move, scroll or **+** and **-** to zoom,
+  **Enter** to keep. Until you save, the whole picture is still there to crop
+  again.
 * **AS IS** writes the tags into the file you opened. The sound is not
   re-encoded; it is the same bytes afterwards.
 * **MP3, M4A, OGG, OPUS, FLAC, WAV** make a new file beside it, tags included.

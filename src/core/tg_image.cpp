@@ -531,6 +531,36 @@ CoverPtr makeCoverFromFile(const std::string &file, std::string *err)
     return c;
 }
 
+CoverPtr cropCover(const CoverPtr &from, Square s, std::string *err)
+{
+    if (!from) { *err = "there is no picture"; return nullptr; }
+    const CoverPtr whole = from->whole ? from->whole : from;
+    Picture p;
+    if (!decodePicture(whole->bytes, &p, err)) return nullptr;
+    s.side = std::max(1, std::min(s.side, std::min(p.w, p.h)));
+    s.x = std::max(0, std::min(s.x, p.w - s.side));
+    s.y = std::max(0, std::min(s.y, p.h - s.side));
+    if (s.side == p.w && s.side == p.h) return whole;
+
+    Picture q;
+    q.w = q.h = s.side;
+    q.rgba.resize((size_t)s.side * s.side * 4);
+    for (int y = 0; y < s.side; y++)
+        memcpy(&q.rgba[(size_t)y * s.side * 4], &p.rgba[((size_t)(s.y + y) * p.w + s.x) * 4], (size_t)s.side * 4);
+    noteAlpha(&q);
+
+    /* A PNG stays one: it is usually a drawing, and JPEG is unkind to those. */
+    const bool png = q.alpha || whole->mime == "image/png";
+    const int side = std::min(s.side, (int)COVER_MAX_SIDE);
+    auto c = std::make_shared<Cover>();
+    if (!encode(q, side, side, png, &c->bytes, err)) return nullptr;
+    c->mime = png ? "image/png" : "image/jpeg";
+    c->w = c->h = side;
+    c->whole = whole;
+    c->crop = s;
+    return c;
+}
+
 CoverPtr existingCover(std::vector<uint8_t> bytes, const std::string &mime)
 {
     if (bytes.empty()) return nullptr;

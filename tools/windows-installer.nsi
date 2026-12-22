@@ -93,6 +93,9 @@ VIAddVersionKey "LegalCopyright"  "MIT licensed; contains LGPL libraries - see N
 ; ---------------------------------------------------------------- interface
 
 !define MUI_ABORTWARNING
+; The description under the list instead of beside it, where it leaves the
+; list too narrow for its own names.
+!define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_ICON   "${ICONFILE}"
 !define MUI_UNICON "${ICONFILE}"
 

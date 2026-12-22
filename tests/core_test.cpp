@@ -294,8 +294,32 @@ static void testPictures()
         const CoverPtr c = makeCoverFromFile("media/alpha.webp", &err);
         CHECK(c && c->mime == "image/png", "transparency was thrown away");
     }
+    /* Cropping: each quarter of the quad is one colour, so the square says
+     * where it came from. JPEG and PNG, inside and hanging off the edge. */
+    for (const char *f : {"quad.jpg", "quad.png"}) {
+        const CoverPtr c = makeCoverFromFile(std::string("media/") + f, &err);
+        if (!c) continue;
+        const int side = c->h / 2;
+        const struct { Square at; int r, g, b; } want[] = {
+            {{0, 0, side}, 255, 0, 0}, {{c->w - side, 0, side}, 0, 255, 0},
+            {{-50, c->h, side}, 0, 0, 255}, {{c->w * 9, c->h * 9, side}, 255, 255, 255}};
+        CoverPtr k = c;
+        for (const auto &w : want) {
+            k = cropCover(k, w.at, &err);        /* each from the last one */
+            Picture p;
+            CHECK(k && k->w == side && k->h == side && k->mime == c->mime && k->whole == c &&
+                  decodePicture(k->bytes, &p, &err) && p.w == side && near(p, .1, .1, w.r, w.g, w.b) &&
+                  near(p, .9, .9, w.r, w.g, w.b), "%s cropped at %d,%d: %s", f, w.at.x, w.at.y, err.c_str());
+            if (!k) break;
+        }
+        k = cropCover(c, {50, 0, 99999}, &err);
+        CHECK(k && k->w == c->h && k->crop.x == 50, "%s: an oversized crop", f);
+        CHECK(k && cropCover(k, {0, 0, 9999}, &err)->w == c->h, "%s: cropped again", f);
+    }
+
     const CoverPtr s = makeCoverFromFile("media/star.svg", &err);
     CHECK(s && s->w == 1500 && s->mime == "image/png", "svg: %s", err.c_str());
+    if (s && s->w == s->h) CHECK(cropCover(s, {0, 0, s->w}, &err) == s, "all of a square is the square");
 
     /* Every EXIF orientation. The files are the quad already turned the other
      * way, so each has to come out as the quad. */

@@ -97,7 +97,7 @@ struct Job {
     std::vector<std::string> lost;
 };
 
-enum Modal { M_NONE, M_CONFIRM, M_ABOUT };
+enum Modal { M_NONE, M_CONFIRM, M_ABOUT, M_CROP };
 enum Mood { MOOD_LEVEL, MOOD_HAPPY, MOOD_SORRY, MOOD_BUSY };
 
 struct App {
@@ -115,6 +115,13 @@ struct App {
 
     Texture2D tex{};
     CoverPtr shown;
+
+    /* The crop window: the uncropped picture, and the square being chosen,
+     * by its middle, in that picture's pixels. */
+    Texture2D cropTex{};
+    CoverPtr cropOf;
+    double cropX = 0, cropY = 0, cropSide = 0;
+    bool cropDrag = false;
 
     std::string status;
     double statusAt = -100;
@@ -212,7 +219,10 @@ void coverFrom(App &a, const std::string &file)
     const CoverPtr c = makeCoverFromFile(file, &err);
     if (!c) { say(a, err, MOOD_SORRY); return; }
     setCover(a, c);
-    say(a, c->note.empty() ? "cover from " + fileName(file) : "cover from " + fileName(file) + ": " + c->note);
+    std::string s = "cover from " + fileName(file);
+    if (!c->note.empty()) s += ": " + c->note;
+    if (c->w != c->h) s += ". It is not square; click it to crop.";
+    say(a, s);
 }
 
 bool hasExt(const std::string &p, const char *list)
@@ -414,25 +424,51 @@ void toolbar(App &a, float W)
     }
 }
 
+Texture2D coverTexture(const CoverPtr &c)
+{
+    Picture p;
+    std::string err;
+    if (!c || !decodePicture(c->bytes, &p, &err)) return Texture2D{};
+    /* Mipmaps, because a 3000 pixel cover drawn at 280 is otherwise mostly
+     * the pixels that got skipped. */
+    Image im = {MemAlloc((unsigned)p.rgba.size()), p.w, p.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+    memcpy(im.data, p.rgba.data(), p.rgba.size());
+    Texture2D t = LoadTextureFromImage(im);
+    UnloadImage(im);
+    GenTextureMipmaps(&t);
+    SetTextureFilter(t, TEXTURE_FILTER_TRILINEAR);
+    SetTextureWrap(t, TEXTURE_WRAP_CLAMP);   /* or the top edge bleeds into the bottom */
+    return t;
+}
+
 void refreshCover(App &a)
 {
     if (a.shown == a.now.cover) return;
     if (a.tex.id) UnloadTexture(a.tex);
-    a.tex = Texture2D{};
     a.shown = a.now.cover;
-    if (!a.shown) return;
-    Picture p;
-    std::string err;
-    if (!decodePicture(a.shown->bytes, &p, &err)) return;
-    /* Shrunk before it is a texture: a 3000 pixel cover drawn at 280 is
-     * otherwise mostly the pixels that got skipped. */
-    Image im = {MemAlloc((unsigned)p.rgba.size()), p.w, p.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-    memcpy(im.data, p.rgba.data(), p.rgba.size());
-    a.tex = LoadTextureFromImage(im);
-    UnloadImage(im);
-    GenTextureMipmaps(&a.tex);
-    SetTextureFilter(a.tex, TEXTURE_FILTER_TRILINEAR);
-    SetTextureWrap(a.tex, TEXTURE_WRAP_CLAMP);   /* or the top edge bleeds into the bottom */
+    a.tex = coverTexture(a.shown);
+}
+
+void openCrop(App &a)
+{
+    const CoverPtr c = a.now.cover, whole = c && c->whole ? c->whole : c;
+    if (!whole) return;
+    if (a.cropTex.id) UnloadTexture(a.cropTex);
+    a.cropTex = coverTexture(whole);
+    if (!a.cropTex.id) { say(a, "That picture cannot be opened, so it cannot be cropped.", MOOD_SORRY); return; }
+    a.cropOf = whole;
+    if (c != whole) {
+        a.cropSide = c->crop.side;
+        a.cropX = c->crop.x + a.cropSide / 2;
+        a.cropY = c->crop.y + a.cropSide / 2;
+    } else {
+        a.cropSide = std::min(a.cropTex.width, a.cropTex.height);
+        a.cropX = a.cropTex.width / 2.0;
+        a.cropY = a.cropTex.height / 2.0;
+    }
+    a.cropDrag = false;
+    a.modal = M_CROP;
+    a.ui.focus = 0;
 }
 
 void coverPane(App &a, Rectangle r)
@@ -456,13 +492,19 @@ void coverPane(App &a, Rectangle r)
     }
     if (hot) {
         tg_cursor(&a.ui, MOUSE_CURSOR_POINTING_HAND);
-        tg_tip(&a.ui, "choose a picture - any format; it is converted if it has to be");
+        tg_tip(&a.ui, a.tex.id ? "crop it or move it around"
+                               : "choose a picture - any format; it is converted if it has to be");
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) a.ui.active = 20;
-        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && a.ui.active == 20) coverDialog(a);
+        if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && a.ui.active == 20) {
+            if (a.tex.id) openCrop(a);
+            else coverDialog(a);
+        }
     }
 
     float y = well.y + side + 8;
-    if (tg_button(&a.ui, 21, {r.x + 10, y, r.width - 84, 28}, "CHOOSE...", idle)) coverDialog(a);
+    if (tg_button(&a.ui, 21, {r.x + 10, y, r.width - 114, 28}, "CHOOSE...", idle)) coverDialog(a);
+    if (tg_icon_button(&a.ui, 24, {r.x + r.width - 98, y, 28, 28}, TG_I_CROP, idle && a.tex.id, 0,
+                       "crop it or move it around")) openCrop(a);
     if (tg_icon_button(&a.ui, 22, {r.x + r.width - 68, y, 28, 28}, TG_I_SAVE, idle && a.now.cover, 0,
                        "save this picture as a file")) exportCover(a);
     if (tg_icon_button(&a.ui, 23, {r.x + r.width - 38, y, 28, 28}, TG_I_TRASH, idle && a.now.cover, 0,
@@ -650,6 +692,94 @@ void confirmModal(App &a)
         a.modal = M_NONE;
         a.format = -1;
         save(a);
+    }
+}
+
+/* The picture moves and the square stays put, which is the way round that
+ * shows what the cover is going to look like. */
+void cropModal(App &a)
+{
+    const float view = std::floor(std::min(420.0f, GetScreenHeight() - 190.0f));
+    const Rectangle r = modalBox(view + 160, view + 150);
+    const Rectangle well = {r.x + 14, r.y + 42, r.width - 28, view + 40};
+    const Rectangle sq = {std::floor(well.x + (well.width - view) / 2), well.y + 20, view, view};
+    const double W = a.cropTex.width, H = a.cropTex.height;
+    const double most = std::min(W, H), least = std::min(most, 64.0);
+    const Vector2 m = GetMousePosition();
+    const bool over = CheckCollisionPointRec(m, well);
+
+    tg_text(&a.ui, TG_F_SMALL, "Drag to move, scroll to zoom.", r.x + 16, r.y + 14, TG_TEXT);
+
+    /* Zooming keeps whatever is at (x, y) on screen where it is. */
+    auto zoom = [&](double by, double x, double y) {
+        const double was = a.cropSide;
+        a.cropSide = std::max(least, std::min(most, was * by));
+        const double moved = (was - a.cropSide) / view;
+        a.cropX += (x - sq.x - view / 2) * moved;
+        a.cropY += (y - sq.y - view / 2) * moved;
+    };
+    const double mx = sq.x + view / 2, my = sq.y + view / 2;
+    if (over && GetMouseWheelMove() != 0) zoom(std::pow(0.9, GetMouseWheelMove()), m.x, m.y);
+    if (over && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) a.cropDrag = true;
+    if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) a.cropDrag = false;
+    if (a.cropDrag) {
+        const Vector2 d = GetMouseDelta();
+        a.cropX -= d.x * a.cropSide / view;
+        a.cropY -= d.y * a.cropSide / view;
+    }
+    if (over || a.cropDrag) tg_cursor(&a.ui, MOUSE_CURSOR_RESIZE_ALL);
+    const double nudge = a.cropSide / view * (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT) ? 10 : 2);
+    if (IsKeyDown(KEY_LEFT)) a.cropX -= nudge;
+    if (IsKeyDown(KEY_RIGHT)) a.cropX += nudge;
+    if (IsKeyDown(KEY_UP)) a.cropY -= nudge;
+    if (IsKeyDown(KEY_DOWN)) a.cropY += nudge;
+    if (IsKeyDown(KEY_EQUAL) || IsKeyDown(KEY_KP_ADD)) zoom(0.98, mx, my);
+    if (IsKeyDown(KEY_MINUS) || IsKeyDown(KEY_KP_SUBTRACT)) zoom(1 / 0.98, mx, my);
+
+    const float y = r.y + r.height - 42;
+    if (tg_icon_button(&a.ui, 70, {r.x + 14, y, 28, 28}, TG_I_ZOOM_OUT, a.cropSide < most, 0, "")) zoom(1.25, mx, my);
+    if (tg_icon_button(&a.ui, 71, {r.x + 46, y, 28, 28}, TG_I_ZOOM_IN, a.cropSide > least, 0, "")) zoom(0.8, mx, my);
+    a.cropX = std::max(a.cropSide / 2, std::min(W - a.cropSide / 2, a.cropX));
+    a.cropY = std::max(a.cropSide / 2, std::min(H - a.cropSide / 2, a.cropY));
+
+    const int side = (int)std::lround(a.cropSide);
+    const std::string size = fmtStr("%dx%d", side, side);
+    tg_text(&a.ui, TG_F_TINY, size.c_str(), r.x + r.width - 16 - tg_measure(&a.ui, TG_F_TINY, size.c_str(), 0),
+            r.y + 17, side < 500 ? TG_AMBER : TG_DIM);
+
+    tg_panel(well, TG_WELL, TG_BORDER);
+    BeginScissorMode((int)well.x + 1, (int)well.y + 1, (int)well.width - 2, (int)well.height - 2);
+    const double k = view / a.cropSide;
+    DrawTexturePro(a.cropTex, {0, 0, (float)W, (float)H},
+                   {(float)(mx - a.cropX * k), (float)(my - a.cropY * k), (float)(W * k), (float)(H * k)},
+                   {0, 0}, 0, WHITE);
+    const Color veil = {0x06, 0x0a, 0x05, 185};
+    DrawRectangleRec({well.x, well.y, well.width, sq.y - well.y}, veil);
+    DrawRectangleRec({well.x, sq.y + view, well.width, well.y + well.height - sq.y - view}, veil);
+    DrawRectangleRec({well.x, sq.y, sq.x - well.x, view}, veil);
+    DrawRectangleRec({sq.x + view, sq.y, well.x + well.width - sq.x - view, view}, veil);
+    DrawRectangleLinesEx({sq.x - 1, sq.y - 1, view + 2, view + 2}, 1, TG_ACCENT);
+    EndScissorMode();
+
+    if (tg_button(&a.ui, 72, {r.x + 84, y, 140, 28}, "WHOLE PICTURE", 1)) {
+        a.modal = M_NONE;
+        setCover(a, a.cropOf);
+        return;
+    }
+    if (tg_button(&a.ui, 73, {r.x + r.width - 208, y, 92, 28}, "CANCEL", 1) || IsKeyPressed(KEY_ESCAPE)) {
+        a.modal = M_NONE;
+        return;
+    }
+    if (tg_button_lit(&a.ui, 74, {r.x + r.width - 106, y, 92, 28}, "CROP", 1) || IsKeyPressed(KEY_ENTER)) {
+        a.modal = M_NONE;
+        const Square at = {(int)std::lround(a.cropX - a.cropSide / 2), (int)std::lround(a.cropY - a.cropSide / 2), side};
+        const CoverPtr c = a.now.cover;
+        if (c->whole && c->crop.x == at.x && c->crop.y == at.y && c->crop.side == at.side) return;
+        std::string err;
+        const CoverPtr cut = cropCover(a.cropOf, at, &err);
+        if (!cut) { say(a, err, MOOD_SORRY); return; }
+        setCover(a, cut);
+        say(a, fmtStr("cropped to %dx%d", cut->w, cut->h));
     }
 }
 
@@ -850,6 +980,7 @@ int run(const std::vector<std::string> &files, const char *shot, int shotAfter)
         a.ui.suppress = 0;
         if (a.modal == M_CONFIRM) confirmModal(a);
         else if (a.modal == M_ABOUT) aboutModal(a, logo);
+        else if (a.modal == M_CROP) cropModal(a);
         tg_ui_overlay(&a.ui);
         tg_cursor_apply(&a.ui);
         EndDrawing();
@@ -866,6 +997,7 @@ int run(const std::vector<std::string> &files, const char *shot, int shotAfter)
 
     if (a.job) { a.job->prog.cancel = true; a.job->th.join(); }
     if (a.tex.id) UnloadTexture(a.tex);
+    if (a.cropTex.id) UnloadTexture(a.cropTex);
     if (logo.id) UnloadTexture(logo);
     tg_ui_free(&a.ui);
     CloseWindow();

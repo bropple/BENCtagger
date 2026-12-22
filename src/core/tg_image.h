@@ -24,11 +24,19 @@ struct Picture {
     std::vector<uint8_t> rgba;
 };
 
+/* A square out of a picture, in that picture's pixels. */
+struct Square {
+    int x = 0, y = 0, side = 0;
+};
+
 struct Cover {
     std::vector<uint8_t> bytes;     /* the file, exactly as it is embedded  */
     std::string mime;
     int w = 0, h = 0;
     std::string note;               /* what was done to it, for the status  */
+    std::shared_ptr<const Cover> whole;     /* what it was cropped from, so that
+                                             * it can be cropped again       */
+    Square crop;                    /* and where                            */
 };
 using CoverPtr = std::shared_ptr<const Cover>;
 
@@ -46,6 +54,11 @@ CoverPtr makeCoverFromFile(const std::string &path, std::string *err);
 /* What is already in a file, kept as found. Null only if there are no bytes;
  * w and h stay 0 when it cannot be decoded. */
 CoverPtr existingCover(std::vector<uint8_t> bytes, const std::string &mime);
+
+/* That much of `from`, as a cover of its own. The original is `from` itself
+ * even when `from` was cropped already, so moving the square twice does not
+ * lose anything twice. The square is pushed inside the picture if it is not. */
+CoverPtr cropCover(const CoverPtr &from, Square s, std::string *err);
 
 std::string sniffMime(const std::vector<uint8_t> &b);
 
