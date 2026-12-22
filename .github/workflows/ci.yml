@@ -9,6 +9,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A newer push makes the older run pointless.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+# The dependency cache is saved as soon as it is built, not at the end of the
+# job, so that a failing test does not cost another twenty minutes of ffmpeg.
 env:
   RAYLIB_VERSION: "5.5"
 
@@ -25,13 +32,18 @@ jobs:
           sudo apt-get install -y build-essential nasm ninja-build python3-venv pkg-config cmake \
             ffmpeg imagemagick zlib1g-dev libgl1-mesa-dev libx11-dev libxrandr-dev \
             libxinerama-dev libxcursor-dev libxi-dev xvfb
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         id: deps
         with:
           path: vendor/deps
           key: deps-linux-x86_64-${{ hashFiles('tools/build-deps.sh') }}
       - if: steps.deps.outputs.cache-hit != 'true'
         run: tools/build-deps.sh --jobs 4
+      - if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: vendor/deps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
       - name: raylib
         run: |
           git clone --depth 1 --branch "$RAYLIB_VERSION" https://github.com/raysan5/raylib.git /tmp/raylib
@@ -63,13 +75,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: brew install ffmpeg imagemagick pkg-config nasm ninja meson
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         id: deps
         with:
           path: vendor/deps
           key: deps-macos-arm64-${{ hashFiles('tools/build-deps.sh') }}
       - if: steps.deps.outputs.cache-hit != 'true'
         run: tools/build-deps.sh --jobs 4
+      - if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: vendor/deps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
       - name: raylib
         run: |
           git clone --depth 1 --branch "$RAYLIB_VERSION" https://github.com/raysan5/raylib.git /tmp/raylib
@@ -116,13 +133,18 @@ jobs:
             mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-meson
             mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-curl
             mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-imagemagick
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         id: deps
         with:
           path: vendor/deps
           key: deps-windows-x86_64-${{ hashFiles('tools/build-deps.sh') }}
       - if: steps.deps.outputs.cache-hit != 'true'
         run: tools/build-deps.sh --jobs 4
+      - if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: vendor/deps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
       - name: raylib
         run: |
           git clone --depth 1 --branch "$RAYLIB_VERSION" https://github.com/raysan5/raylib.git /tmp/raylib
