@@ -33,7 +33,8 @@ if os.path.exists(_icns):
 # and the other has to move with it - see tools/make-dmg-background.sh, which
 # reads these same three numbers.
 background = defines.get("background", "assets/brand/dmg-background.png")
-window_rect = ((200, 120), (640, 400))
+# The height is the picture's 400 plus the title bar, which Finder counts.
+window_rect = ((200, 120), (640, 428))
 icon_locations = {
     appname: (160, 250),
     "Applications": (480, 250),
