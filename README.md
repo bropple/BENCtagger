@@ -1,0 +1,78 @@
+<p align="center">
+  <img src="assets/brand/BENCO_Logo_README.png" alt="BENCO Holdings" width="420">
+</p>
+
+# BENCtagger
+
+[![build](https://github.com/bropple/BENCtagger/actions/workflows/ci.yml/badge.svg)](https://github.com/bropple/BENCtagger/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-78b946)](LICENSE)
+
+Fill in what a song is called, who made it and what the cover looks like. Drop a
+song on the window, drop a picture on it, type, save.
+
+![the BENCtagger window](docs/gui.png)
+
+It takes whatever audio and whatever picture you have. A WebP or a HEIC off a
+phone becomes a JPEG on the way in, because that is what players read.
+
+## Using it
+
+```
+make
+./benctagger                      # or: ./benctagger song.mp3 cover.webp
+```
+
+* **Tab** goes to the next field, **Ctrl+S** saves, **Ctrl+Z** undoes. A label
+  turns amber when its field differs from the file.
+* Several artists, composers or genres go in one field with semicolons between.
+* **AS IS** writes the tags into the file you opened. The sound is not
+  re-encoded; it is the same bytes afterwards.
+* **MP3, M4A, OGG, OPUS, FLAC, WAV** make a new file beside it, tags included.
+  If the sound is already in that codec it is copied over rather than encoded
+  again.
+* A file that cannot hold tags - AC-3, a Sun .au - opens anyway, set to convert.
+
+One file at a time. Folders are next.
+
+## What it is careful about
+
+* The original is replaced in one step, and only after the new copy has been
+  read back. If anything goes wrong, the file you had is the file you have.
+* Only what you changed is written. Lyrics, ratings, replay gain, back covers
+  and tags nobody has heard of stay where they were.
+* If a format cannot hold something as typed, it says which field.
+* MP3s get ID3v2.3, which everything reads, unless they already had 2.4.
+
+## Formats
+
+| | tags in place | convert from | convert to |
+|---|---|---|---|
+| MP3, M4A/MP4, FLAC, Ogg, Opus, WAV | yes | yes | yes |
+| AAC, AIFF, WMA, WavPack, APE, Musepack, TTA, DSF, Matroska | yes | yes | |
+| anything else ffmpeg decodes | | yes | |
+
+Pictures: JPEG, PNG, WebP, HEIC, AVIF, GIF, BMP, TIFF, TGA, JPEG 2000, SVG.
+JPEG XL when ffmpeg was built with it. JPEG and PNG up to 3000 pixels are
+embedded untouched; larger is scaled to that.
+
+## Building
+
+Needs a C++17 compiler, [raylib](https://www.raylib.com/) 5.5, ffmpeg 7.1 or
+later and [TagLib](https://taglib.org/) 2.0 or later. raylib is looked for in
+`vendor/raylib`, then `RAYLIB=/prefix`, then pkg-config.
+
+```
+pacman -S ffmpeg taglib           # or: brew install ffmpeg taglib raylib
+make && make testmedia && make test
+```
+
+For a binary that needs nothing installed, `tools/build-deps.sh` builds static
+ffmpeg and TagLib into `vendor/deps`, and `make` prefers them. `make info` says
+what was found.
+
+If you build raylib yourself for Windows, run `tools/no-gamepads.sh` on its
+source first; without it the window can take ten seconds to open.
+
+## Licence
+
+MIT. The libraries have their own terms; see [NOTICE](NOTICE).

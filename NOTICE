@@ -1,0 +1,133 @@
+BENCtagger
+Copyright (c) 2026 Ben Ropple
+Licensed under the MIT License. See LICENSE.
+
+Third-party material in this repository, or linked into the binaries it makes.
+If you redistribute BENCtagger, ship this file with it.
+
+================================================================================
+1. FFmpeg
+================================================================================
+
+Decodes and encodes the audio and the pictures. LGPL v2.1 or later;
+tools/build-deps.sh enables no GPL component. A build against a system FFmpeg
+is under whatever terms that one was built with.
+
+    Copyright (c) 2000-2026 the FFmpeg developers
+    <https://ffmpeg.org/legal.html>
+
+The LGPL asks that whoever receives a binary can replace the FFmpeg in it. For a
+static build, tools/build-deps.sh and make reproduce the link, and
+vendor/deps/CONFIGURE records how it was configured.
+
+================================================================================
+2. TagLib
+================================================================================
+
+Reads and writes the tags. Offered under the LGPL v2.1 or the MPL 1.1; used here
+under the MPL. Unmodified; the source is at <https://taglib.org/>.
+
+    Copyright (c) 2002-2026 Scott Wheeler and contributors
+
+================================================================================
+3. LAME  (static builds)
+================================================================================
+
+Encodes MP3. LGPL v2 or later. Unmodified; <https://lame.sourceforge.io/>.
+
+    Copyright (c) 1999-2017 The LAME Project
+
+================================================================================
+4. Opus, libogg, libvorbis  (static builds)
+================================================================================
+
+    Copyright (c) 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin,
+    Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de
+    Castro Lopo, Mozilla, Amazon
+    Copyright (c) 2002-2020 Xiph.org Foundation
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are met:
+
+    - Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+    - Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimer in the documentation
+      and/or other materials provided with the distribution.
+    - Neither the name of the Xiph.org Foundation nor the names of its
+      contributors may be used to endorse or promote products derived from this
+      software without specific prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+    AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+    ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+    LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+    CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+    SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+    INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+    CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+    ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+    POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+5. dav1d  (static builds)
+================================================================================
+
+Decodes AVIF pictures.
+
+    Copyright (c) 2018-2026, VideoLAN and dav1d authors
+    All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are met:
+
+    1. Redistributions of source code must retain the above copyright notice,
+       this list of conditions and the following disclaimer.
+    2. Redistributions in binary form must reproduce the above copyright notice,
+       this list of conditions and the following disclaimer in the documentation
+       and/or other materials provided with the distribution.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+    AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+    ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+    LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+    CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+    SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+    INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+    CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+    ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+    POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+6. raylib
+================================================================================
+
+The window. zlib/libpng licence.
+
+    Copyright (c) 2013-2026 Ramon Santamaria (@raysan5)
+
+================================================================================
+7. nanosvg
+================================================================================
+
+Reads SVG artwork. zlib licence; in vendor/nanosvg, unmodified.
+
+    Copyright (c) 2013-14 Mikko Mononen
+
+================================================================================
+8. stb_truetype
+================================================================================
+
+Public domain, or MIT. In vendor/stb, unmodified.
+
+    Copyright (c) 2017 Sean Barrett
+
+================================================================================
+9. Terminus (TTF)
+================================================================================
+
+The interface font, bundled unmodified under the SIL Open Font License 1.1. The
+licence is assets/fonts/OFL.txt and is in the program's about window.
+

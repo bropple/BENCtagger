@@ -1,0 +1,27 @@
+*.o
+*.d
+*.a
+dist/
+benctagger
+benctagger-test
+mkembed
+src/core/tg_embed.c
+*.exe
+*.res.o
+.deps-prefix
+*.app/
+
+# Built prefixes and their sources. The single headers are ours to keep.
+vendor/*
+!vendor/stb/
+!vendor/nanosvg/
+
+# Made by `make testmedia`.
+media/
+
+# The delivered artwork; what is used is in assets/icon.
+tarr-tagger-icon/
+
+/*.png
+.DS_Store
+._*

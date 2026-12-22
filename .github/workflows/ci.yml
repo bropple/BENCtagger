@@ -1,0 +1,145 @@
+name: build
+
+# All three platforms, linked statically, so what comes out of a push is the
+# same shape as a release. See BENCO's build-and-packaging conventions.
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  RAYLIB_VERSION: "5.5"
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: tools/check-version.sh && tools/check-icons.sh
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential nasm ninja-build python3-venv pkg-config cmake \
+            ffmpeg imagemagick zlib1g-dev libgl1-mesa-dev libx11-dev libxrandr-dev \
+            libxinerama-dev libxcursor-dev libxi-dev xvfb
+      - uses: actions/cache@v6
+        id: deps
+        with:
+          path: vendor/deps
+          key: deps-linux-x86_64-${{ hashFiles('tools/build-deps.sh') }}
+      - if: steps.deps.outputs.cache-hit != 'true'
+        run: tools/build-deps.sh --jobs 4
+      - name: raylib
+        run: |
+          git clone --depth 1 --branch "$RAYLIB_VERSION" https://github.com/raysan5/raylib.git /tmp/raylib
+          tools/no-gamepads.sh /tmp/raylib
+          cmake -S /tmp/raylib -B /tmp/raylib/build -DCMAKE_INSTALL_PREFIX="$PWD/vendor/raylib" \
+            -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/raylib/build -j4
+          cmake --install /tmp/raylib/build
+      - run: make info
+      - run: make -j4
+      - name: Self-contained
+        run: |
+          ldd benctagger
+          ! ldd benctagger | grep -E 'libav|libsw|libtag|libmp3lame|libopus|libvorbis|libdav1d|libraylib'
+      - run: make testmedia && make test
+      - name: The window comes up
+        run: xvfb-run -a -s "-screen 0 1200x800x24" ./benctagger media/t.flac media/star.svg --shot window.png
+      - run: tools/package.sh linux-x86_64 "$(git rev-parse --short HEAD)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: benctagger-linux
+          path: |
+            dist/*
+            window.png
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install ffmpeg imagemagick pkg-config nasm ninja meson
+      - uses: actions/cache@v6
+        id: deps
+        with:
+          path: vendor/deps
+          key: deps-macos-arm64-${{ hashFiles('tools/build-deps.sh') }}
+      - if: steps.deps.outputs.cache-hit != 'true'
+        run: tools/build-deps.sh --jobs 4
+      - name: raylib
+        run: |
+          git clone --depth 1 --branch "$RAYLIB_VERSION" https://github.com/raysan5/raylib.git /tmp/raylib
+          tools/no-gamepads.sh /tmp/raylib
+          cmake -S /tmp/raylib -B /tmp/raylib/build -DCMAKE_INSTALL_PREFIX="$PWD/vendor/raylib" \
+            -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/raylib/build -j4
+          cmake --install /tmp/raylib/build
+      - run: make info
+      - run: make -j4
+      - name: Self-contained
+        run: |
+          otool -L benctagger
+          ! otool -L benctagger | grep -E 'libav|libsw|libtag|homebrew|/opt/'
+      - run: make testmedia && make test
+      - name: Bundle
+        run: |
+          strip -x benctagger
+          TG_VERSION=0.0.0 tools/macos-app.sh benctagger BENCtagger.app
+          BENCtagger.app/Contents/MacOS/BENCtagger --version
+          mkdir -p dist
+          hdiutil create -volname BENCtagger -srcfolder BENCtagger.app -fs HFS+ -format UDZO \
+            "dist/benctagger-$(git rev-parse --short HEAD)-macos-arm64.dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: benctagger-macos
+          path: dist/*
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git make perl zip diffutils tar
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-imagemagick
+      - uses: actions/cache@v6
+        id: deps
+        with:
+          path: vendor/deps
+          key: deps-windows-x86_64-${{ hashFiles('tools/build-deps.sh') }}
+      - if: steps.deps.outputs.cache-hit != 'true'
+        run: tools/build-deps.sh --jobs 4
+      - name: raylib
+        run: |
+          git clone --depth 1 --branch "$RAYLIB_VERSION" https://github.com/raysan5/raylib.git /tmp/raylib
+          tools/no-gamepads.sh /tmp/raylib
+          make -C /tmp/raylib/src PLATFORM=PLATFORM_DESKTOP RAYLIB_LIBTYPE=STATIC -j4
+          mkdir -p vendor/raylib/include vendor/raylib/lib
+          cp /tmp/raylib/src/{raylib,raymath,rlgl}.h vendor/raylib/include/
+          cp /tmp/raylib/src/libraylib.a vendor/raylib/lib/
+      - run: make info
+      - run: make -j4
+      - name: Self-contained
+        run: |
+          objdump -p benctagger.exe | grep 'DLL Name'
+          ! objdump -p benctagger.exe | grep -iE 'DLL Name:.*(libgcc|libwinpthread|libstdc|msys-|avcodec|avformat|avutil|swscale|swresample|libtag|zlib|mp3lame|opus|vorbis|dav1d)'
+      - run: make testmedia && make test
+      - run: tools/package.sh windows-x86_64 "$(git rev-parse --short HEAD)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: benctagger-windows
+          path: dist/*
