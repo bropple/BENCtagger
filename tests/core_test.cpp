@@ -227,12 +227,36 @@ static void testKept()
 #endif
 }
 
+/* The quad as a Targa, made here because the ones ImageMagick writes depend on
+ * which ImageMagick. Palette or not, packed or not, either way up. */
+static std::vector<uint8_t> targa(bool pal, bool rle, bool top)
+{
+    const int W = 400, H = 300;
+    const uint8_t bgr[4][3] = {{0, 0, 255}, {0, 255, 0}, {255, 0, 0}, {255, 255, 255}};
+    std::vector<uint8_t> b = {0, pal, (uint8_t)((pal ? 1 : 2) + (rle ? 8 : 0)), 0, 0,
+                              (uint8_t)(pal ? 4 : 0), 0, (uint8_t)(pal ? 24 : 0), 0, 0, 0, 0,
+                              W & 255, W >> 8, H & 255, H >> 8, (uint8_t)(pal ? 8 : 24),
+                              (uint8_t)(top ? 0x20 : 0)};
+    if (pal)
+        for (const auto &c : bgr) b.insert(b.end(), c, c + 3);
+    for (int row = 0; row < H; row++) {
+        const int y = top ? row : H - 1 - row;
+        for (int x = 0; x < W; x += rle ? 100 : 1) {
+            const uint8_t i = (uint8_t)((y >= H / 2) * 2 + (x >= W / 2));
+            if (rle) b.push_back(0x80 | 99);
+            if (pal) b.push_back(i);
+            else b.insert(b.end(), bgr[i], bgr[i] + 3);
+        }
+    }
+    return b;
+}
+
 static void testPictures()
 {
     printf("pictures\n");
     std::string err;
     for (const char *f : {"quad.png", "quad.jpg", "quad.webp", "quad.gif", "quad.bmp", "quad.tiff",
-                          "quad.avif", "quad.heic", "quad.jxl", "quad.tga", "quad.jp2", "cmyk.jpg", "big.heic",
+                          "quad.avif", "quad.heic", "quad.jxl", "quad.jp2", "cmyk.jpg", "big.heic",
                           "tiles.heic", "tilesrot.heic"}) {
         if (!have(f)) continue;
         if (std::string(f) == "quad.jxl" && !avcodec_find_decoder(AV_CODEC_ID_JPEGXL)) {
@@ -241,13 +265,11 @@ static void testPictures()
             continue;
         }
         err.clear();
-        const std::string e = fileExt(f);
-        const Picture p = e == "tga" ? Picture{400, 300, false, false, {}}
-                                     : fileToPicture(std::string("media/") + f, &err);
+        const Picture p = fileToPicture(std::string("media/") + f, &err);
         CHECK(p.w > 0, "%s: %s", f, err.c_str());
         if (p.w < 1) continue;
         CHECK(p.w * 3 == p.h * 4, "%s: %dx%d", f, p.w, p.h);
-        if (e != "tga") CHECK(isQuad(p), "%s: wrong colours", f);
+        CHECK(isQuad(p), "%s: wrong colours", f);
         const CoverPtr c = makeCoverFromFile(std::string("media/") + f, &err);
         CHECK(c && (c->mime == "image/jpeg" || c->mime == "image/png"), "%s: %s", f, err.c_str());
         if (!c) continue;
@@ -255,6 +277,14 @@ static void testPictures()
         Picture back;
         CHECK(decodePicture(c->bytes, &back, &err) && back.w == c->w && isQuad(back),
               "%s: the cover made from it is wrong", f);
+    }
+    for (int v = 0; v < 8; v++) {
+        const std::string f = g_dir + "/quad.tga";
+        writeFile(f, targa(v & 1, v & 2, v & 4), &err);
+        const CoverPtr c = makeCoverFromFile(f, &err);
+        Picture p;
+        CHECK(c && decodePicture(c->bytes, &p, &err) && p.w == 400 && p.h == 300 && isQuad(p),
+              "targa %d: %s", v, err.c_str());
     }
     if (have("big.jpg")) {
         const CoverPtr c = makeCoverFromFile("media/big.jpg", &err);
@@ -374,7 +404,7 @@ static void testConvert()
 static void testNames()
 {
     printf("names\n");
-    CHECK(withExt("/a/b.c/Mr. X.mp3", "flac") == "/a/b.c/Mr. X.flac", "%s", withExt("/a/b.c/Mr. X.mp3", "flac").c_str());
+    CHECK(path(withExt("/a/b.c/Mr. X.mp3", "flac")) == path("/a/b.c/Mr. X.flac"), "%s", withExt("/a/b.c/Mr. X.mp3", "flac").c_str());
     CHECK(fileExt("/x/Song.FLAC") == "flac", "ext");
     const std::string p = work("t.mp3");
     CHECK(fileName(freePath(p)) == "t (2).mp3", "%s", freePath(p).c_str());

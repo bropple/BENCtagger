@@ -301,10 +301,8 @@ void tagsFromAv(const AVFormatContext *fmt, const AVStream *audio, Tags *t)
     }
 }
 
-bool readBack(const std::string &p, Tags *t)
+void fromFile(const TagLib::FileRef &r, Tags *t)
 {
-    TagLib::FileRef r = openRef(p, false);
-    if (r.isNull() || !r.file()->isValid()) return false;
     fromProperties(r.properties(), t);
     const Pictures pics = r.complexProperties("PICTURE");
     const int at = coverIndex(pics);
@@ -314,6 +312,15 @@ bool readBack(const std::string &p, Tags *t)
         t->cover = existingCover({(const uint8_t *)b.data(), (const uint8_t *)b.data() + b.size()},
                                  m.value("mimeType").value<TagLib::String>().to8Bit(true));
     }
+}
+
+/* Opens the file, so it must not already be open here: TagLib asks for write
+ * access, and Windows will not let the same file be opened twice that way. */
+bool readBack(const std::string &p, Tags *t)
+{
+    TagLib::FileRef r = openRef(p, false);
+    if (r.isNull() || !r.file()->isValid()) return false;
+    fromFile(r, t);
     return true;
 }
 
@@ -364,7 +371,7 @@ bool readTrack(const std::string &p, AudioInfo *info, Tags *tags, std::string *e
     TagLib::FileRef r = openRef(p, false);
     if (!r.isNull() && r.file()->isValid()) {
         info->taggable = writable(r.file());
-        readBack(p, tags);
+        fromFile(r, tags);
     } else {
         tagsFromAv(c, st, tags);
     }

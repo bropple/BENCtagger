@@ -51,7 +51,7 @@ if [ -n "$IM" ]; then
     $IM -size 200x150 xc:blue xc:white +append media/bottom.png
     $IM media/top.png media/bottom.png -append -depth 8 PNG24:media/quad.png
     rm media/top.png media/bottom.png
-    for e in jpg webp gif bmp tiff avif heic jxl tga jp2; do m media/quad.png -quality 95 "media/quad.$e"; done
+    for e in jpg webp gif bmp tiff avif heic jxl jp2; do m media/quad.png -quality 95 "media/quad.$e"; done
     # Each EXIF orientation's pixels, turned so that obeying it gives the quad.
     # The test writes the orientation in.
     i=1
