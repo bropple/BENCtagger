@@ -259,42 +259,77 @@ Section "Desktop shortcut" SEC_DESKTOP
   SetOutPath "$INSTDIR"
 SectionEnd
 
-; --------------------------------------------------------------- open with
+; ------------------------------------------------------------- right-click menu
 ;
 ; On the menu, not in charge. Somebody who installs a tag editor has not asked
 ; for every song on their machine to stop playing when it is double-clicked.
-; This key is named after the executable, which is how Explorer looks it up and
-; also what makes it safe to delete whole.
+;
+; Three registrations, because Windows has three places to look:
+;   OpenWithProgids         the Open with menu itself
+;   Applications            the longer "Choose another app" list. On its own it
+;                           does not reach the menu, which is how v0.1.0 shipped
+;   SystemFileAssociations  "Edit tags with BENCtagger" on the menu directly;
+;                           Windows 11 keeps those under Show more options
 
-!define OPENWITH "Software\Classes\Applications\benctagger.exe"
+!define CLASSES  "Software\Classes"
+!define OPENWITH "${CLASSES}\Applications\benctagger.exe"
+!define PROGID   "BENCtagger.Song"
 
-!macro OpenWith EXT
-  WriteRegStr HKLM "${OPENWITH}\SupportedTypes" ".${EXT}" ""
+!macro EachSong DO
+  !insertmacro ${DO} "mp3"
+  !insertmacro ${DO} "m4a"
+  !insertmacro ${DO} "m4b"
+  !insertmacro ${DO} "mp4"
+  !insertmacro ${DO} "aac"
+  !insertmacro ${DO} "flac"
+  !insertmacro ${DO} "ogg"
+  !insertmacro ${DO} "oga"
+  !insertmacro ${DO} "opus"
+  !insertmacro ${DO} "wav"
+  !insertmacro ${DO} "aif"
+  !insertmacro ${DO} "aiff"
+  !insertmacro ${DO} "wma"
+  !insertmacro ${DO} "wv"
+  !insertmacro ${DO} "ape"
+  !insertmacro ${DO} "mpc"
+  !insertmacro ${DO} "tta"
+  !insertmacro ${DO} "dsf"
+  !insertmacro ${DO} "mka"
+  !insertmacro ${DO} "ac3"
+  !insertmacro ${DO} "au"
 !macroend
 
-Section "Add to the Open with menu" SEC_ASSOC
+; NeverDefault: for a type nothing else has claimed, the only verb there is
+; would otherwise become the double-click. Single: one file at a time, so it is
+; not offered for a selection of twenty.
+!macro MenuAdd EXT
+  WriteRegStr HKLM "${OPENWITH}\SupportedTypes" ".${EXT}" ""
+  WriteRegStr HKLM "${CLASSES}\.${EXT}\OpenWithProgids" "${PROGID}" ""
+  !define VERB "${CLASSES}\SystemFileAssociations\.${EXT}\shell\BENCtagger"
+  WriteRegStr HKLM "${VERB}" "" "Edit tags with BENCtagger"
+  WriteRegStr HKLM "${VERB}" "Icon" '"$INSTDIR\benctagger.exe",0'
+  WriteRegStr HKLM "${VERB}" "MultiSelectModel" "Single"
+  WriteRegStr HKLM "${VERB}" "NeverDefault" ""
+  WriteRegStr HKLM "${VERB}\command" "" '"$INSTDIR\benctagger.exe" "%1"'
+  !undef VERB
+!macroend
+
+; Only what is ours: other programs keep values in the same OpenWithProgids.
+!macro MenuRemove EXT
+  DeleteRegValue HKLM "${CLASSES}\.${EXT}\OpenWithProgids" "${PROGID}"
+  DeleteRegKey HKLM "${CLASSES}\SystemFileAssociations\.${EXT}\shell\BENCtagger"
+!macroend
+
+Section "Add to the right-click menu" SEC_ASSOC
   WriteRegStr HKLM "${OPENWITH}" "FriendlyAppName" "BENCtagger"
   WriteRegStr HKLM "${OPENWITH}\shell\open\command" \
                    "" '"$INSTDIR\benctagger.exe" "%1"'
-  !insertmacro OpenWith "mp3"
-  !insertmacro OpenWith "m4a"
-  !insertmacro OpenWith "m4b"
-  !insertmacro OpenWith "mp4"
-  !insertmacro OpenWith "aac"
-  !insertmacro OpenWith "flac"
-  !insertmacro OpenWith "ogg"
-  !insertmacro OpenWith "oga"
-  !insertmacro OpenWith "opus"
-  !insertmacro OpenWith "wav"
-  !insertmacro OpenWith "aif"
-  !insertmacro OpenWith "aiff"
-  !insertmacro OpenWith "wma"
-  !insertmacro OpenWith "wv"
-  !insertmacro OpenWith "ape"
-  !insertmacro OpenWith "mpc"
-  !insertmacro OpenWith "mka"
-  !insertmacro OpenWith "ac3"
-  !insertmacro OpenWith "au"
+  WriteRegStr HKLM "${CLASSES}\${PROGID}" "" "Song"
+  WriteRegStr HKLM "${CLASSES}\${PROGID}\DefaultIcon" "" '"$INSTDIR\benctagger.exe",0'
+  WriteRegStr HKLM "${CLASSES}\${PROGID}\shell\open" "FriendlyAppName" "BENCtagger"
+  WriteRegStr HKLM "${CLASSES}\${PROGID}\shell\open\command" \
+                   "" '"$INSTDIR\benctagger.exe" "%1"'
+  !insertmacro EachSong MenuAdd
 
   ; Without this Explorer does not notice until it is restarted.
   System::Call 'shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
@@ -306,7 +341,7 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} \
     "A shortcut on the desktop as well as in the Start Menu."
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_ASSOC} \
-    "Adds BENCtagger to the Open with menu of songs. What a double-click does is left alone."
+    "Right-click a song to edit its tags. What a double-click does is left alone."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; ---------------------------------------------------------------- post
@@ -369,6 +404,8 @@ Section "Uninstall"
   RMDir  "$SMPROGRAMS\BENCtagger"
   Delete "$DESKTOP\BENCtagger.lnk"
 
+  !insertmacro EachSong MenuRemove
+  DeleteRegKey HKLM "${CLASSES}\${PROGID}"
   DeleteRegKey HKLM "${OPENWITH}"
   System::Call 'shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
 

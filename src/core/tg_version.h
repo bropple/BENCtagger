@@ -10,7 +10,7 @@
 
 #define TG_VERSION_MAJOR 0
 #define TG_VERSION_MINOR 1
-#define TG_VERSION_PATCH 0
+#define TG_VERSION_PATCH 1
 
 #define TG_STR2(x) #x
 #define TG_STR(x)  TG_STR2(x)
