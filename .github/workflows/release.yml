@@ -1,0 +1,66 @@
+name: release
+
+# Pushing a tag builds all three platforms and publishes them:
+#
+#   git tag -a v0.1.0 -m "BENCtagger v0.1.0" -m "What is new, as markdown."
+#   git push origin v0.1.0
+#
+# The body of the tag's message goes at the top of the release page. Nothing is
+# published unless every platform passed. If GitHub drops a job, `gh run rerun
+# ID --failed` picks up where it stopped.
+
+on:
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: tools/check-version.sh "$GITHUB_REF_NAME"
+
+  build:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ github.ref_name }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      V: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      # checkout leaves an annotated tag pointing at the bare commit, without
+      # its message.
+      - run: git fetch --force origin "refs/tags/$V:refs/tags/$V"
+      - uses: actions/download-artifact@v8
+        with:
+          path: dl
+          pattern: benctagger-*
+      - name: Gather
+        run: |
+          mkdir out
+          for f in linux-x86_64.tar.gz macos-arm64.dmg windows-x86_64.zip windows-setup.exe; do
+            find dl -name "benctagger-$V-$f" -exec cp {} out/ \;
+            test -s "out/benctagger-$V-$f"
+          done
+          cd out
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Notes
+        run: |
+          git tag -l --format='%(contents:body)' "$V" > notes.md
+          sed "s/@V@/$V/g" tools/release-notes.md >> notes.md
+          cat notes.md
+      - run: gh release create "$V" --verify-tag --title "BENCtagger $V" --notes-file notes.md out/*

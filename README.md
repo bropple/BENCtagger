@@ -15,6 +15,19 @@ song on the window, drop a picture on it, type, save.
 It takes whatever audio and whatever picture you have. A WebP or a HEIC off a
 phone becomes a JPEG on the way in, because that is what players read.
 
+## Getting it
+
+The [latest release](https://github.com/bropple/BENCtagger/releases/latest) has
+a Windows installer, a portable Windows zip, a disk image for Apple silicon Macs
+and a Linux x86_64 archive. None of them need anything else installed.
+
+The apps are not signed, so the first launch takes an extra step:
+
+* **Windows**: at "Windows protected your PC", choose **More info**, then **Run
+  anyway**.
+* **macOS**: open it once and dismiss the warning, then go to **System Settings >
+  Privacy & Security** and choose **Open Anyway**.
+
 ## Using it
 
 ```

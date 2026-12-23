@@ -8,6 +8,13 @@ on:
     branches: [ main, master ]
   pull_request:
   workflow_dispatch:
+  # release.yml runs these same jobs, so a release has passed what a push does.
+  workflow_call:
+    inputs:
+      version:
+        description: 'What to call the files; the commit when empty'
+        type: string
+        default: ''
 
 # A newer push makes the older run pointless.
 concurrency:
@@ -18,6 +25,7 @@ concurrency:
 # job, so that a failing test does not cost another twenty minutes of ffmpeg.
 env:
   RAYLIB_VERSION: "5.5"
+  LABEL: ${{ inputs.version || github.sha }}
 
 jobs:
   linux:
@@ -61,7 +69,7 @@ jobs:
       - run: make testmedia && make test
       - name: The window comes up
         run: xvfb-run -a -s "-screen 0 1200x800x24" ./benctagger media/t.flac media/star.svg --shot window.png
-      - run: tools/package.sh linux-x86_64 "$(git rev-parse --short HEAD)"
+      - run: tools/package.sh linux-x86_64 "$LABEL"
       - uses: actions/upload-artifact@v7
         with:
           name: benctagger-linux
@@ -72,6 +80,10 @@ jobs:
   macos:
     runs-on: macos-latest
     timeout-minutes: 90
+    # Without this everything is built for the runner's own macOS and will not
+    # open on an older one. Matches LSMinimumSystemVersion in macos-app.sh.
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
       - run: brew install ffmpeg imagemagick pkg-config nasm ninja meson
@@ -79,7 +91,7 @@ jobs:
         id: deps
         with:
           path: vendor/deps
-          key: deps-macos-arm64-${{ hashFiles('tools/build-deps.sh') }}
+          key: deps-macos-arm64-11.0-${{ hashFiles('tools/build-deps.sh') }}
       - if: steps.deps.outputs.cache-hit != 'true'
         run: tools/build-deps.sh --jobs 4
       - if: steps.deps.outputs.cache-hit != 'true'
@@ -101,6 +113,10 @@ jobs:
         run: |
           otool -L benctagger
           ! otool -L benctagger | grep -E 'libav|libsw|libtag|homebrew|/opt/'
+      - name: Opens on older Macs
+        run: |
+          vtool -show-build benctagger
+          test "$(vtool -show-build benctagger | awk '$1 == "minos" { print $2 }')" = "$MACOSX_DEPLOYMENT_TARGET"
       - run: make testmedia && make test
       - name: Bundle
         run: |
@@ -116,7 +132,7 @@ jobs:
           /tmp/dmgvenv/bin/pip install -q dmgbuild
           mkdir -p dist
           DMGBUILD=/tmp/dmgvenv/bin/dmgbuild tools/macos-dmg.sh BENCtagger.app \
-            "dist/benctagger-$(git rev-parse --short HEAD)-macos-arm64.dmg"
+            "dist/benctagger-$LABEL-macos-arm64.dmg"
       - name: The disk image is styled and what is in it runs
         run: |
           hdiutil attach dist/*.dmg -mountpoint /Volumes/BENCtagger
@@ -190,8 +206,8 @@ jobs:
           objdump -p benctagger.exe | grep 'DLL Name'
           ! objdump -p benctagger.exe | grep -iE 'DLL Name:.*(libgcc|libwinpthread|libstdc|msys-|avcodec|avformat|avutil|swscale|swresample|libtag|zlib|mp3lame|opus|vorbis|dav1d)'
       - run: make testmedia && make test
-      - run: tools/package.sh windows-x86_64 "$(git rev-parse --short HEAD)"
-      - run: tools/windows-installer.sh "$(git rev-parse --short HEAD)"
+      - run: tools/package.sh windows-x86_64 "$LABEL"
+      - run: tools/windows-installer.sh "$LABEL"
       - name: Install, upgrade, uninstall
         shell: pwsh
         run: tools/test-installer.ps1 (Get-Item dist/*-setup.exe).FullName
