@@ -13,9 +13,12 @@
  *   | status                                           |
  *   +--------------------------------------------------+
  *
- * One file, all of it on screen at once, and nothing written until SAVE.
+ * With a folder open the left side is the list of songs, and the cover small
+ * under it. Whatever is typed goes on the songs that are selected, which to
+ * begin with is all of them. Nothing is written until SAVE.
  */
 
+#include "tg_album.h"
 #include "tg_convert.h"
 #include "tg_embed.h"
 #include "tg_file.h"
@@ -86,15 +89,20 @@ void traceHook(int level, const char *text, va_list args)
  * State
  * ------------------------------------------------------------------ */
 
-/* Saving and converting happen on a thread of their own. It gets copies of
- * everything and the window reads nothing but `prog` until `done`. */
+/* Reading a folder, saving and converting happen on a thread of their own. It
+ * gets copies of everything and the window reads nothing but the progress
+ * until `done`. */
+enum Kind { J_READ, J_SAVE, J_CONVERT };
 struct Job {
     std::thread th;
-    Progress prog;
+    Batch b;
     std::atomic<bool> done{false};
-    bool ok = false, converting = false;
-    std::string src, dst, err;
-    std::vector<std::string> lost;
+    Kind kind = J_READ;
+    std::vector<std::string> paths, skipped;    /* reading */
+    std::string name, picture;
+    std::vector<Track> songs;
+    std::vector<Item> items;                    /* writing */
+    std::string label;
 };
 
 enum Modal { M_NONE, M_CONFIRM, M_ABOUT, M_CROP };
@@ -102,13 +110,11 @@ enum Mood { MOOD_LEVEL, MOOD_HAPPY, MOOD_SORRY, MOOD_BUSY };
 
 struct App {
     tg_ui ui;
-    bool open = false;
-    std::string path;
-    AudioInfo info;
-    Tags disk, now;                 /* as saved, and as on screen            */
-    std::vector<Tags> undo, redo;
-    int lastEdit = 0;               /* which field, so typing is one step    */
-    double lastEditAt = -10;
+    Album al;
+    std::string name;               /* the folder's, when there is one       */
+    int anchor = 0;                 /* where shift-click selects from        */
+    float listScroll = 0;
+    bool listShow = false;          /* bring the selected song into view     */
     bool lyrics = false;            /* the lyrics are up, not the fields      */
     float lyricsScroll = 0;
 
@@ -131,7 +137,7 @@ struct App {
     Mood mood = MOOD_LEVEL;
 
     Modal modal = M_NONE;
-    std::string pending;            /* open this once the question is settled */
+    std::vector<std::string> pending;   /* open this once the question is settled */
     bool quitAfter = false, quit = false;
     int page = 0;
     float scroll = 0;
@@ -140,7 +146,11 @@ struct App {
 
     std::unique_ptr<Job> job;
 
-    bool dirty() const { return open && now != disk; }
+    bool open() const { return !al.empty(); }
+    bool many() const { return al.size() > 1; }
+    bool dirty() const { return al.dirtyCount() > 0; }
+    /* The one being edited, or the first of them. */
+    const Track &song() const { return al.songs()[al.firstSelected()]; }
 };
 
 std::string fmtStr(const char *f, ...)
@@ -165,55 +175,41 @@ void say(App &a, const std::string &s, Mood m = MOOD_LEVEL)
  * Actions
  * ------------------------------------------------------------------ */
 
-void pushUndo(App &a, const Tags &was)
+/* As much of the start of `s` as fits. */
+std::string fit(const App &a, int size, const std::string &s, float w)
 {
-    a.undo.push_back(was);
-    if (a.undo.size() > 200) a.undo.erase(a.undo.begin());
-    a.redo.clear();
+    if (tg_measure(&a.ui, size, s.c_str(), 0) <= w) return s;
+    size_t n = s.size();
+    std::string t;
+    do {
+        if (n) n--;
+        while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+        t = s.substr(0, n) + "...";
+    } while (n && tg_measure(&a.ui, size, t.c_str(), 0) > w);
+    return t;
 }
 
-void load(App &a, const std::string &p)
+std::string songs(int n) { return fmtStr("%d song%s", n, n == 1 ? "" : "s"); }
+
+/* Everything that depends on which songs are open. */
+void opened(App &a, std::vector<Track> tracks, const std::string &name)
 {
-    AudioInfo info;
-    Tags t;
-    std::string err;
-    if (!readTrack(p, &info, &t, &err)) { say(a, err, MOOD_SORRY); return; }
-    if (p != a.path) a.lyricsScroll = 0;
-    a.open = true;
-    a.path = p;
-    a.info = info;
-    a.disk = a.now = t;
-    a.undo.clear();
-    a.redo.clear();
-    a.lastEdit = 0;
+    a.al.set(std::move(tracks));
+    a.name = name;
+    a.anchor = 0;
+    a.listScroll = a.lyricsScroll = 0;
     a.ui.focus = 0;
     a.format = -1;
-    if (!info.taggable) {
+    const auto &v = a.al.songs();
+    if (std::none_of(v.begin(), v.end(), [](const Track &t) { return t.info.taggable; })) {
         /* Nowhere to put a tag, so the useful thing is a file that has one. */
+        const AudioInfo &info = v[0].info;
         a.format = info.lossless ? FMT_FLAC : FMT_M4A;
         for (int f = 0; f < FMT_COUNT; f++)
             if (isCopy(info, f)) a.format = f;
         while (a.format > 0 && !formatAvailable(a.format)) a.format--;
-        say(a, fileName(p) + " cannot hold tags. Convert it and the new file will.");
-    } else {
-        say(a, "opened " + fileName(p));
     }
-    SetWindowTitle((fileName(p) + " - " TG_NAME).c_str());
-}
-
-void requestOpen(App &a, const std::string &p)
-{
-    if (a.job) { say(a, "Still working. One moment."); return; }
-    if (a.dirty()) { a.pending = p; a.quitAfter = false; a.modal = M_CONFIRM; a.ui.focus = 0; return; }
-    load(a, p);
-}
-
-void setCover(App &a, const CoverPtr &c)
-{
-    if (a.now.cover == c) return;
-    pushUndo(a, a.now);
-    a.lastEdit = 0;
-    a.now.cover = c;
+    SetWindowTitle(((a.many() ? name : fileName(v[0].path)) + " - " TG_NAME).c_str());
 }
 
 void coverFrom(App &a, const std::string &file)
@@ -221,8 +217,9 @@ void coverFrom(App &a, const std::string &file)
     std::string err;
     const CoverPtr c = makeCoverFromFile(file, &err);
     if (!c) { say(a, err, MOOD_SORRY); return; }
-    setCover(a, c);
+    a.al.setCover(c);
     std::string s = "cover from " + fileName(file);
+    if (a.al.count() > 1) s += " on " + songs(a.al.count());
     if (!c->note.empty()) s += ": " + c->note;
     if (c->w != c->h) s += ". It is not square; click it to crop.";
     say(a, s);
@@ -234,38 +231,90 @@ bool hasExt(const std::string &p, const char *list)
     return (" " + std::string(list) + " ").find(e) != std::string::npos && e != "  ";
 }
 
-void dropped(App &a, const std::vector<std::string> &files)
+/* Songs, folders of them, and a picture to go on whatever they come to. */
+void load(App &a, const std::vector<std::string> &files)
 {
-    std::string song, picture;
-    int songs = 0;
+    std::vector<std::string> paths;
+    std::string picture, name, err;
     for (const std::string &f : files) {
-        if (DirectoryExists(f.c_str())) { say(a, "One file at a time, for now. That is a folder.", MOOD_SORRY); return; }
-        if (hasExt(f, IMAGE_EXTS)) { picture = f; continue; }
-        if (!songs++) song = f;
+        std::error_code ec;
+        if (std::filesystem::is_directory(path(f), ec)) {
+            const std::vector<std::string> in = songsIn(f, &err);
+            paths.insert(paths.end(), in.begin(), in.end());
+            const std::string full = utf8(std::filesystem::absolute(path(f), ec).lexically_normal());
+            name = fileName(full).empty() ? fileName(fileDir(full)) : fileName(full);
+        } else if (hasExt(f, IMAGE_EXTS)) {
+            picture = f;
+        } else {
+            paths.push_back(f);
+        }
     }
-    if (songs) {
-        requestOpen(a, song);
-        if (songs > 1) say(a, fmtStr("%d songs. One at a time, for now; this is the first.", songs));
+    if (paths.empty()) { say(a, err, MOOD_SORRY); return; }
+
+    if (paths.size() == 1) {
+        Track t;
+        t.path = paths[0];
+        if (!readTrack(t.path, &t.info, &t.disk, &err)) { say(a, err, MOOD_SORRY); return; }
+        t.now = t.disk;
+        const bool can = t.info.taggable;
+        opened(a, {t}, "");
+        say(a, can ? "opened " + fileName(t.path)
+                   : fileName(t.path) + " cannot hold tags. Convert it and the new file will.");
+        if (!picture.empty()) coverFrom(a, picture);
+        return;
     }
-    if (picture.empty() || a.modal != M_NONE) return;
-    if (!a.open) say(a, "That is a picture. It needs a song to go on.", MOOD_SORRY);
-    else if (!a.job) coverFrom(a, picture);
+    if (name.empty()) {
+        std::sort(paths.begin(), paths.end(), naturalLess);
+        name = fileName(fileDir(paths[0]));
+    }
+    a.job = std::make_unique<Job>();
+    Job *p = a.job.get();
+    p->paths = paths;
+    p->name = name;
+    p->picture = picture;
+    p->label = "Reading " + name;
+    p->b.total = (int)paths.size();
+    a.ui.focus = 0;
+    p->th = std::thread([p] {
+        try { p->songs = readTracks(p->paths, &p->b, &p->skipped); }
+        catch (const std::exception &e) { p->songs.clear(); p->skipped.push_back(e.what()); }
+        p->done = true;
+    });
 }
 
-void openDialog(App &a)
+void requestOpen(App &a, const std::vector<std::string> &files)
+{
+    if (a.job) { say(a, "Still working. One moment."); return; }
+    if (a.dirty()) { a.pending = files; a.quitAfter = false; a.modal = M_CONFIRM; a.ui.focus = 0; return; }
+    load(a, files);
+}
+
+void dropped(App &a, const std::vector<std::string> &files)
+{
+    const bool pictures = std::all_of(files.begin(), files.end(), [](const std::string &f) { return hasExt(f, IMAGE_EXTS) && !DirectoryExists(f.c_str()); });
+    if (files.empty()) return;
+    if (!pictures) requestOpen(a, files);
+    else if (!a.open()) say(a, "That is a picture. It needs a song to go on.", MOOD_SORRY);
+    else if (!a.job) coverFrom(a, files.back());
+}
+
+std::string songDir(const App &a) { return a.open() ? fileDir(a.song().path) : ""; }
+
+void openDialog(App &a, bool folder)
 {
     char out[4096] = {0};
-    const std::string dir = a.open ? fileDir(a.path) : "";
-    const int rc = tg_open_dialog(GetWindowHandle(), "Open a song", dir.empty() ? "." : dir.c_str(),
-                                  "Audio", AUDIO_EXTS, 0, out, sizeof out);
-    if (rc == TG_DLG_OK) requestOpen(a, out);
-    else if (rc == TG_DLG_UNAVAILABLE) say(a, "No file dialog here (install zenity or kdialog). Drop the file on the window.", MOOD_SORRY);
+    const std::string dir = songDir(a);
+    const char *from = dir.empty() ? "." : dir.c_str();
+    const int rc = folder ? tg_folder_dialog(GetWindowHandle(), "Open a folder of songs", from, out, sizeof out)
+                          : tg_open_dialog(GetWindowHandle(), "Open a song", from, "Audio", AUDIO_EXTS, 0, out, sizeof out);
+    if (rc == TG_DLG_OK) requestOpen(a, {out});
+    else if (rc == TG_DLG_UNAVAILABLE) say(a, "No file dialog here (install zenity or kdialog). Drop it on the window.", MOOD_SORRY);
 }
 
 void coverDialog(App &a)
 {
     char out[4096] = {0};
-    const std::string dir = fileDir(a.path);
+    const std::string dir = songDir(a);
     const int rc = tg_open_dialog(GetWindowHandle(), "Choose a picture", dir.empty() ? "." : dir.c_str(),
                                   "Pictures", IMAGE_EXTS, 0, out, sizeof out);
     if (rc == TG_DLG_OK) coverFrom(a, out);
@@ -274,56 +323,76 @@ void coverDialog(App &a)
 
 void exportCover(App &a)
 {
-    const char *ext = a.now.cover->mime == "image/png" ? "png" : "jpg";
-    const std::string want = freePath(utf8(path(fileDir(a.path)) / path(fileStem(a.path) + "." + ext)));
+    const CoverPtr c = a.al.view().cover;
+    const char *ext = c->mime == "image/png" ? "png" : "jpg";
+    const std::string stem = a.al.count() > 1 ? "cover" : fileStem(a.song().path);
+    const std::string want = freePath(utf8(path(songDir(a)) / path(stem + "." + ext)));
     char out[4096] = {0};
     const int rc = tg_save_dialog(GetWindowHandle(), "Save the picture", want.c_str(), "Picture", ext, out, sizeof out);
     if (rc == TG_DLG_CANCELLED) return;
     std::string to = rc == TG_DLG_OK ? out : want, err;
     if (fileExt(to).empty()) to = freePath(to + "." + ext);
-    if (writeFile(to, a.now.cover->bytes, &err)) say(a, "saved " + fileName(to), MOOD_HAPPY);
+    if (writeFile(to, c->bytes, &err)) say(a, "saved " + fileName(to), MOOD_HAPPY);
     else say(a, err, MOOD_SORRY);
 }
 
-bool canSave(const App &a)
+/* Saving is for every song that changed, selected or not; converting is for
+ * the selected ones. */
+std::vector<Item> toWrite(const App &a)
 {
-    return a.open && !a.job && (a.format >= 0 || (a.info.taggable && a.dirty()));
+    std::vector<Item> v;
+    for (int i = 0; i < a.al.size(); i++) {
+        const Track &t = a.al.songs()[i];
+        if (a.format >= 0 ? !a.al.selected(i) : !(t.info.taggable && t.dirty())) continue;
+        v.emplace_back();
+        v.back().song = i;
+    }
+    return v;
 }
+
+bool canSave(const App &a) { return a.open() && !a.job && !toWrite(a).empty(); }
 
 /* Returns whether a job was started. */
 bool save(App &a)
 {
     if (!canSave(a)) {
-        if (a.open && !a.job) say(a, "Nothing has changed.");
+        if (!a.open() || a.job) return false;
+        if (a.dirty()) say(a, "These cannot hold tags. Convert them and the new files will.", MOOD_SORRY);
+        else say(a, "Nothing has changed.");
         return false;
     }
     auto j = std::make_unique<Job>();
-    j->src = a.path;
-    j->converting = a.format >= 0;
-    if (j->converting) {
+    j->kind = a.format >= 0 ? J_CONVERT : J_SAVE;
+    j->items = toWrite(a);
+    j->songs = a.al.songs();
+    std::string what = j->items.size() > 1 ? songs((int)j->items.size()) : fileName(j->songs[j->items[0].song].path);
+    if (j->kind == J_CONVERT) {
         const FormatInfo &f = formatInfo(a.format);
-        const std::string want = freePath(withExt(a.path, f.ext));
-        char out[4096] = {0};
-        const int rc = tg_save_dialog(GetWindowHandle(), "Save the new file", want.c_str(), f.label,
-                                      f.ext, out, sizeof out);
-        if (rc == TG_DLG_CANCELLED) return false;
-        j->dst = rc == TG_DLG_OK ? out : want;
-        /* The dialog only asked about replacing the name that was typed. */
-        if (fileExt(j->dst) != f.ext) j->dst = freePath(j->dst + "." + f.ext);
+        if (!a.many()) {
+            const std::string want = freePath(withExt(a.song().path, f.ext));
+            char out[4096] = {0};
+            const int rc = tg_save_dialog(GetWindowHandle(), "Save the new file", want.c_str(), f.label,
+                                          f.ext, out, sizeof out);
+            if (rc == TG_DLG_CANCELLED) return false;
+            std::string &dst = j->items[0].dst;
+            dst = rc == TG_DLG_OK ? out : want;
+            /* The dialog only asked about replacing the name that was typed. */
+            if (fileExt(dst) != f.ext) dst = freePath(dst + "." + f.ext);
+        }
+        j->label = "Converting " + what + " to " + f.label;
     } else {
-        j->dst = a.path;
+        j->label = "Saving " + what;
     }
+    j->b.total = (int)j->items.size();
 
     Job *p = j.get();
-    const Tags disk = a.disk, now = a.now;
     const int format = a.format, quality = a.quality;
-    j->th = std::thread([p, disk, now, format, quality] {
+    j->th = std::thread([p, format, quality] {
         try {
-            p->ok = p->converting ? convert(p->src, p->dst, format, quality, now, &p->prog, &p->lost, &p->err)
-                                  : saveTags(p->dst, disk, now, &p->lost, &p->err);
+            writeTracks(p->songs, &p->items, format, quality, &p->b);
         } catch (const std::exception &e) {
-            p->ok = false;
-            p->err = std::string("that went wrong: ") + e.what();
+            for (Item &i : p->items)
+                if (!i.ok && i.err.empty()) i.err = std::string("that went wrong: ") + e.what();
         }
         p->done = true;
     });
@@ -332,40 +401,78 @@ bool save(App &a)
     return true;
 }
 
+void finishReading(App &a, Job &j)
+{
+    if (j.b.one.cancel) { say(a, "cancelled"); return; }
+    if (j.songs.empty()) { say(a, j.skipped.empty() ? "nothing to open" : j.skipped[0], MOOD_SORRY); return; }
+    int deaf = 0;
+    for (const Track &t : j.songs) deaf += !t.info.taggable;
+    const int n = (int)j.songs.size();
+    opened(a, std::move(j.songs), j.name);
+    if (!j.picture.empty()) coverFrom(a, j.picture);
+    else if (!j.skipped.empty())
+        say(a, "opened " + songs(n) + fmtStr(". %d would not open: ", (int)j.skipped.size()) + j.skipped[0], MOOD_SORRY);
+    else if (deaf)
+        say(a, "opened " + songs(n) + fmtStr(". %d cannot hold tags; convert to give them some.", deaf));
+    else
+        say(a, "opened " + songs(n) + ". What you type goes on the selected ones.");
+}
+
 void finishJob(App &a)
 {
     if (!a.job || !a.job->done) return;
     a.job->th.join();
     const std::unique_ptr<Job> j = std::move(a.job);
-    if (!j->ok) {
+    if (j->kind == J_READ) { finishReading(a, *j); return; }
+
+    int ok = 0, bad = 0;
+    std::string err;
+    std::vector<std::string> lost;
+    for (const Item &i : j->items) {
+        if (i.ok) ok++;
+        else if (!bad++ || err == "cancelled") err = i.err;
+        for (const std::string &l : i.lost)
+            if (i.ok && std::find(lost.begin(), lost.end(), l) == lost.end()) lost.push_back(l);
+    }
+    const bool many = j->items.size() > 1, converting = j->kind == J_CONVERT;
+    if (!converting) {
+        a.al.saved(j->items);
+    } else if (!bad) {
+        std::vector<Track> made;
+        for (Item &i : j->items) made.push_back(std::move(i.after));
+        opened(a, std::move(made), a.name);
+    }
+    if (bad) {
         a.pending.clear();
         a.quitAfter = false;
-        say(a, j->err, j->err == "cancelled" ? MOOD_LEVEL : MOOD_SORRY);
+        if (many) err = fmtStr("%d of %d done. ", ok, ok + bad) + err;
+        say(a, err, j->b.one.cancel ? MOOD_LEVEL : MOOD_SORRY);
         return;
     }
-    load(a, j->dst);
-    std::string s = (j->converting ? "converted to " : "saved ") + fileName(j->dst);
-    if (!j->lost.empty()) {
+    const std::string &dst = j->items[0].dst;
+    std::string s = converting ? "converted to " : "saved ";
+    s += !many ? fileName(dst) : converting ? fileName(fileDir(dst)) + ". These are the new ones, in a folder of that name." : songs(ok);
+    if (!lost.empty()) {
         s += ". This format did not keep as given: ";
-        for (size_t i = 0; i < j->lost.size(); i++) s += (i ? ", " : "") + j->lost[i];
+        for (size_t i = 0; i < lost.size(); i++) s += (i ? ", " : "") + lost[i];
     }
     say(a, s, MOOD_HAPPY);
-    if (a.quitAfter) a.quit = true;
+    /* Not if some are still unsaved, being of a kind that cannot be. */
+    const bool left = a.dirty();
+    if (left && (a.quitAfter || !a.pending.empty())) say(a, fmtStr("%d cannot hold tags, so they are not saved. Convert them.", a.al.dirtyCount()), MOOD_SORRY);
+    else if (a.quitAfter) a.quit = true;
     else if (!a.pending.empty()) load(a, a.pending);
     a.pending.clear();
+    a.quitAfter = false;
 }
 
-void step(App &a, std::vector<Tags> &from, std::vector<Tags> &to)
+/* Undo and redo, showing whichever side it happened on. */
+void step(App &a, bool back)
 {
-    if (from.empty() || a.job) return;
-    to.push_back(a.now);
-    a.now = from.back();
-    from.pop_back();
-    /* Show whichever side it happened on. */
-    const Tags &was = to.back();
-    const bool words = a.now.f[F_LYRICS] != was.f[F_LYRICS];
-    if (a.now.f != was.f && words != a.lyrics) { a.lyrics = words; a.ui.focus = 0; }
-    a.lastEdit = 0;
+    if (a.job || !(back ? a.al.canUndo() : a.al.canRedo())) return;
+    const int what = back ? a.al.undo() : a.al.redo();
+    if (what && (what < 0) != a.lyrics) { a.lyrics = what < 0; a.ui.focus = 0; }
+    a.listShow = true;
 }
 
 /* ------------------------------------------------------------------ *
@@ -400,13 +507,20 @@ void toolbar(App &a, float W)
         x += 30;
         return hit;
     };
-    if (icon(1, TG_I_FOLDER, idle, "open a song (Ctrl+O), or drop one on the window")) openDialog(a);
-    x += 8;
-    if (icon(2, TG_I_UNDO, idle && !a.undo.empty(), "undo (Ctrl+Z)")) step(a, a.undo, a.redo);
-    if (icon(3, TG_I_REDO, idle && !a.redo.empty(), "redo (Ctrl+Shift+Z)")) step(a, a.redo, a.undo);
-    if (icon(4, TG_I_X, idle && a.dirty(), "put everything back to what is in the file")) {
-        pushUndo(a, a.now);
-        a.now = a.disk;
+    for (int i = 0; i < 2; i++) {
+        const Rectangle b = {x, 5, i ? 84.0f : 64.0f, 28};
+        if (tg_button(&a.ui, i ? 7 : 1, b, i ? "FOLDER" : "SONG", idle)) openDialog(a, i);
+        if (idle && !tg_ui_blocked(&a.ui) && CheckCollisionPointRec(GetMousePosition(), b))
+            tg_tip(&a.ui, "%s", i ? "open a folder of songs and edit them together (Ctrl+Shift+O), or drop one on the window"
+                                  : "open a song (Ctrl+O), or drop one on the window");
+        x += b.width + 4;
+    }
+    x += 6;
+    if (icon(2, TG_I_UNDO, idle && a.al.canUndo(), "undo (Ctrl+Z)")) step(a, true);
+    if (icon(3, TG_I_REDO, idle && a.al.canRedo(), "redo (Ctrl+Shift+Z)")) step(a, false);
+    if (icon(4, TG_I_X, idle && a.dirty(), a.many() ? "put every song back to what is in its file"
+                                                    : "put everything back to what is in the file")) {
+        a.al.revert();
         a.ui.focus = 0;
     }
 
@@ -415,17 +529,22 @@ void toolbar(App &a, float W)
         a.ui.focus = 0;
         a.pageBuilt = -1;
     }
-    const Rectangle r = {W - 138, 5, 98, 28};
-    const char *label = a.format >= 0 ? "CONVERT" : "SAVE";
-    const bool on = canSave(a);
-    if (on ? tg_button_lit(&a.ui, 6, r, label, 1) : tg_button(&a.ui, 6, r, label, 0)) save(a);
+    const int n = a.open() && !a.job ? (int)toWrite(a).size() : 0;
+    const bool on = n > 0;
+    const std::string count = a.many() && on ? fmtStr(" %d", n) : "",
+                      label = (a.format >= 0 ? "CONVERT" : "SAVE") + count;
+    const float bw = a.many() ? 124 : 98;
+    const Rectangle r = {W - 40 - bw, 5, bw, 28};
+    if (on ? tg_button_lit(&a.ui, 6, r, label.c_str(), 1) : tg_button(&a.ui, 6, r, label.c_str(), 0)) save(a);
     if (on && CheckCollisionPointRec(GetMousePosition(), r))
-        tg_tip(&a.ui, "%s", a.format >= 0 ? "make a new file with these tags; the one you opened is not touched"
-                                         : "write these tags into the file (Ctrl+S)");
+        tg_tip(&a.ui, "%s", a.format >= 0
+            ? (a.many() ? fmtStr("make new files of the selected songs, in a folder called %s; the ones you opened are not touched", formatInfo(a.format).label).c_str()
+                        : "make a new file with these tags; the one you opened is not touched")
+            : (a.many() ? "write the songs that changed (Ctrl+S)" : "write these tags into the file (Ctrl+S)"));
 
-    if (a.open) {
+    if (a.open()) {
         const float left = x + 14, right = r.x - 14;
-        const std::string n = (a.dirty() ? "* " : "") + fileName(a.path);
+        const std::string n = (a.dirty() ? "* " : "") + (a.many() ? a.name : fileName(a.song().path));
         tg_text_clip(&a.ui, TG_F_SMALL, n.c_str(),
                      std::max(left, right - tg_measure(&a.ui, TG_F_SMALL, n.c_str(), 0)), 11, right - left, TG_TEXT);
     }
@@ -450,15 +569,15 @@ Texture2D coverTexture(const CoverPtr &c)
 
 void refreshCover(App &a)
 {
-    if (a.shown == a.now.cover) return;
+    if (a.shown == a.al.view().cover) return;
     if (a.tex.id) UnloadTexture(a.tex);
-    a.shown = a.now.cover;
+    a.shown = a.al.view().cover;
     a.tex = coverTexture(a.shown);
 }
 
 void openCrop(App &a)
 {
-    const CoverPtr c = a.now.cover, whole = c && c->whole ? c->whole : c;
+    const CoverPtr c = a.al.view().cover, whole = c && c->whole ? c->whole : c;
     if (!whole) return;
     if (a.cropTex.id) UnloadTexture(a.cropTex);
     a.cropTex = coverTexture(whole);
@@ -482,9 +601,11 @@ void coverPane(App &a, Rectangle r)
 {
     refreshCover(a);
     /* As big as the pane allows, leaving room under it for the buttons and
-     * the facts. */
-    const float side = std::min(r.width - 20, r.height - 128);
-    const Rectangle well = {r.x + (r.width - side) / 2, r.y + 12, side, side};
+     * the facts - or beside it, when there is a list to make room for. */
+    const bool small = a.many();
+    const float side = small ? r.height - 20 : std::min(r.width - 20, r.height - 128);
+    const Rectangle well = {small ? r.x + 10 : r.x + (r.width - side) / 2, r.y + (small ? 8 : 12), side, side};
+    const CoverPtr cover = a.al.view().cover;
     const bool idle = !a.job, hot = idle && !tg_ui_blocked(&a.ui) && CheckCollisionPointRec(GetMousePosition(), well);
     tg_panel(well, TG_WELL, hot ? TG_ACCENT : TG_BORDER);
     if (a.tex.id) {
@@ -494,8 +615,9 @@ void coverPane(App &a, Rectangle r)
                        {well.x + (side - w) / 2, well.y + (side - h) / 2, w, h}, {0, 0}, 0, WHITE);
     } else {
         const float cx = well.x + side / 2, cy = well.y + side / 2;
-        tg_text_center(&a.ui, TG_F_SMALL, a.now.cover ? "Cannot show this one." : "No cover.", cx, cy - 18, TG_DIM);
-        tg_text_center(&a.ui, TG_F_TINY, "Drop a picture here, or click.", cx, cy + 6, TG_DIM);
+        tg_text_center(&a.ui, small ? TG_F_TINY : TG_F_SMALL,
+                       cover ? "Cannot show this one." : a.al.coversDiffer() ? "Different covers." : "No cover.", cx, cy - 18, TG_DIM);
+        tg_text_center(&a.ui, TG_F_TINY, small ? "Drop one here." : "Drop a picture here, or click.", cx, cy + 6, TG_DIM);
     }
     if (hot) {
         tg_cursor(&a.ui, MOUSE_CURSOR_POINTING_HAND);
@@ -508,32 +630,39 @@ void coverPane(App &a, Rectangle r)
         }
     }
 
-    float y = well.y + side + 8;
-    if (tg_button(&a.ui, 21, {r.x + 10, y, r.width - 114, 28}, "CHOOSE...", idle)) coverDialog(a);
-    if (tg_icon_button(&a.ui, 24, {r.x + r.width - 98, y, 28, 28}, TG_I_CROP, idle && a.tex.id, 0,
+    float y = small ? well.y : well.y + side + 8;
+    const float bx = small ? well.x + side + 8 : r.x + 10, bw = r.x + r.width - 10 - bx;
+    if (tg_button(&a.ui, 21, {bx, y, small ? bw : bw - 94, 28}, "CHOOSE...", idle)) coverDialog(a);
+    if (small) y += 32;
+    const float ix = small ? bx : bx + bw - 88;
+    if (tg_icon_button(&a.ui, 24, {ix, y, 28, 28}, TG_I_CROP, idle && a.tex.id, 0,
                        "crop it or move it around")) openCrop(a);
-    if (tg_icon_button(&a.ui, 22, {r.x + r.width - 68, y, 28, 28}, TG_I_SAVE, idle && a.now.cover, 0,
+    if (tg_icon_button(&a.ui, 22, {ix + 30, y, 28, 28}, TG_I_SAVE, idle && cover, 0,
                        "save this picture as a file")) exportCover(a);
-    if (tg_icon_button(&a.ui, 23, {r.x + r.width - 38, y, 28, 28}, TG_I_TRASH, idle && a.now.cover, 0,
-                       "take the picture off")) setCover(a, nullptr);
+    if (tg_icon_button(&a.ui, 23, {ix + 60, y, 28, 28}, TG_I_TRASH, idle && (cover || a.al.coversDiffer()), 0,
+                       "take the picture off")) a.al.setCover(nullptr);
     y += 38;
 
-    const AudioInfo &i = a.info;
+    const AudioInfo &i = a.song().info;
     auto line = [&](const std::string &s, Color c) {
-        tg_text_clip(&a.ui, TG_F_TINY, s.c_str(), r.x + 12, y, r.width - 24, c);
+        tg_text(&a.ui, TG_F_TINY, fit(a, TG_F_TINY, s, bw - 2).c_str(), bx + 2, y, c);
         y += 17;
     };
-    if (a.now.cover) {
-        const Cover &c = *a.now.cover;
+    if (cover) {
+        const Cover &c = *cover;
         std::string kind = c.mime.compare(0, 6, "image/") == 0 ? c.mime.substr(6) : "picture";
         for (char &ch : kind) ch = (char)toupper((unsigned char)ch);
         line(fmtStr("%s  %dx%d  %d KB", kind.c_str(), c.w, c.h, (int)((c.bytes.size() + 1023) / 1024)), TG_DIM);
     } else {
-        line("no picture", TG_DIM);
+        line(a.al.coversDiffer() ? "different pictures" : "no picture", TG_DIM);
     }
-    const int s = (int)std::lround(i.seconds);
+    double seconds = 0;
+    for (int k = 0; k < a.al.size(); k++)
+        if (a.al.selected(k)) seconds += a.al.songs()[k].info.seconds;
+    const int s = (int)std::lround(seconds);
     const std::string len = s >= 3600 ? fmtStr("%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
                                       : fmtStr("%d:%02d", s / 60, s % 60);
+    if (a.al.count() > 1) { line(songs(a.al.count()), TG_DIM); line(len, TG_DIM); return; }
     std::string snd = i.codecLabel + "  " + len;
     if (i.kbps) snd += fmtStr("  %d kbps", i.kbps);
     line(snd, TG_DIM);
@@ -545,11 +674,86 @@ void coverPane(App &a, Rectangle r)
 
 enum { FIELD_ID = 100 };
 
+/* Go to another song, keeping the field that was being typed in. */
+void goTo(App &a, int i)
+{
+    if (i < 0 || i >= a.al.size()) return;
+    a.al.select(i);
+    a.anchor = i;
+    a.listShow = true;
+    a.lyricsScroll = 0;
+    const int f = a.ui.focus - FIELD_ID;
+    if (f == F_LYRICS) a.ui.caret = a.ui.anchor = 0;
+    else if (f >= 0 && f < F_COUNT) tg_field_focus(&a.ui, a.ui.focus, a.al.view().f[f]);
+}
+
+void listPane(App &a, Rectangle r)
+{
+    const Vector2 m = GetMousePosition();
+    const bool all = a.al.count() == a.al.size(), idle = !tg_ui_blocked(&a.ui);
+    const Rectangle top = {r.x + 10, r.y + 8, r.width - 20, 26};
+    if (tg_toggle(&a.ui, 34, top, fmtStr("ALL %d SONGS", a.al.size()).c_str(), all)) { a.al.selectAll(); a.ui.focus = 0; }
+    if (idle && CheckCollisionPointRec(m, top)) tg_tip(&a.ui, "edit them all together (Ctrl+A)");
+
+    const float rowH = 20;
+    const Rectangle box = {r.x + 10, r.y + 40, r.width - 20, r.height - 42};
+    tg_panel(box, TG_WELL, TG_BORDER);
+    const float most = std::max(0.0f, a.al.size() * rowH + 8 - box.height);
+    const bool hot = idle && CheckCollisionPointRec(m, box), overBar = hot && most > 0 && m.x > box.x + box.width - 10;
+    if (hot) a.listScroll -= GetMouseWheelMove() * rowH * 3;
+    if (overBar && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) a.ui.active = 35;
+    if (a.ui.active == 35 && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) a.listScroll = most * (m.y - box.y) / box.height;
+    if (a.listShow) {
+        const float y = a.al.firstSelected() * rowH;
+        a.listScroll = std::max(y + rowH + 8 - box.height, std::min(y, a.listScroll));
+        a.listShow = false;
+    }
+    a.listScroll = std::max(0.0f, std::min(most, a.listScroll));
+
+    BeginScissorMode((int)box.x + 1, (int)box.y + 1, (int)box.width - 2, (int)box.height - 2);
+    for (int i = (int)(a.listScroll / rowH); i < a.al.size(); i++) {
+        const Track &t = a.al.songs()[i];
+        const Rectangle row = {box.x + 1, box.y + 4 + i * rowH - a.listScroll, box.width - (most > 0 ? 11.0f : 2.0f), rowH};
+        if (row.y > box.y + box.height) break;
+        const bool on = a.al.selected(i), over = hot && !overBar && CheckCollisionPointRec(m, row);
+        if (over) {
+            tg_cursor(&a.ui, MOUSE_CURSOR_POINTING_HAND);
+            if (t.info.taggable) tg_tip(&a.ui, "%s   (Ctrl or Shift to select several)", fit(a, TG_F_TINY, fileName(t.path), 420).c_str());
+            else tg_tip(&a.ui, "%s cannot hold tags; convert it", fit(a, TG_F_TINY, fileName(t.path), 420).c_str());
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+                const bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) ||
+                                  IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER);
+                if (shift) a.al.select(a.anchor, i);
+                else if (ctrl) a.al.toggle(i);
+                else a.al.select(i);
+                if (!shift) a.anchor = i;
+                a.ui.focus = 0;
+                a.lyricsScroll = 0;
+            }
+        }
+        if (on) DrawRectangleRec(row, TG_EDGE);
+        else if (over) DrawRectangleRec(row, TG_PANEL_HI);
+        const Color c = t.dirty() ? TG_AMBER : on ? TG_TEXT : TG_DIM;
+        const std::string n = fit(a, TG_F_SMALL, t.now.f[F_TRACK], 26), &title = t.now.f[F_TITLE];
+        tg_text(&a.ui, TG_F_SMALL, n.c_str(), row.x + 30 - tg_measure(&a.ui, TG_F_SMALL, n.c_str(), 0), row.y + 2, c);
+        /* No title yet: the file's name, as a hint of what it ought to be. */
+        const std::string label = fit(a, TG_F_SMALL, title.empty() ? "(" + fileStem(t.path) + ")" : title, row.width - 46);
+        tg_text(&a.ui, TG_F_SMALL, label.c_str(), row.x + 40, row.y + 2, c);
+    }
+    EndScissorMode();
+    if (most > 0) {
+        const float h = std::max(24.0f, box.height * box.height / (most + box.height));
+        DrawRectangleRec({box.x + box.width - 7, box.y + 2 + (box.height - h - 4) * a.listScroll / most, 5, h},
+                         overBar || a.ui.active == 35 ? TG_ACCENT : TG_EDGE);
+    }
+}
+
 void showLyrics(App &a, bool on)
 {
     a.lyrics = on;
     a.ui.focus = 0;
-    if (!on) return;
+    if (!on || a.al.count() != 1) return;
     /* Ready to type, from the top and with nothing selected: Tab's way of
      * selecting everything would put a whole song one key from gone. */
     a.ui.focus = FIELD_ID + F_LYRICS;
@@ -560,21 +764,13 @@ void showLyrics(App &a, bool on)
 
 void fieldsPane(App &a, Rectangle r)
 {
-    const Tags was = a.now;
-    int edited = 0;
-    auto remember = [&] {
-        if (!edited) return;
-        /* A burst of typing in one field is one thing to undo. */
-        if (edited != a.lastEdit || GetTime() - a.lastEditAt > 1.5) pushUndo(a, was);
-        a.lastEdit = edited;
-        a.lastEditAt = GetTime();
-    };
-
+    Album &al = a.al;
+    const bool several = al.count() > 1;
     float tx = r.x + 6;
     for (int i = 0; i < 2; i++) {
         bool changed = false;
         for (int f = 0; f < F_COUNT; f++)
-            if ((f == F_LYRICS) == (i == 1)) changed |= a.now.f[f] != a.disk.f[f];
+            if ((f == F_LYRICS) == (i == 1)) changed |= al.changed(f);
         const std::string label = std::string(changed ? "* " : "") + (i ? "LYRICS" : "TAGS");
         const float w = tg_measure(&a.ui, TG_F_SMALL, label.c_str(), 1) + 24;
         const Rectangle b = {tx, r.y + 8, w, 26};
@@ -584,19 +780,26 @@ void fieldsPane(App &a, Rectangle r)
         tx += w + 5;
     }
     {
-        const std::string &t = a.now.f[F_LYRICS];
+        const std::string &t = al.view().f[F_LYRICS];
         const int n = t.empty() ? 0 : 1 + (int)std::count(t.begin(), t.end(), '\n');
-        const std::string s = n ? fmtStr("%d line%s of lyrics", n, n == 1 ? "" : "s") : "no lyrics";
+        const std::string s = several ? "editing " + std::string(al.count() == al.size() ? "all " : "") + songs(al.count())
+                            : n ? fmtStr("%d line%s of lyrics", n, n == 1 ? "" : "s") : "no lyrics";
         tg_text(&a.ui, TG_F_TINY, s.c_str(), r.x + r.width - 12 - tg_measure(&a.ui, TG_F_TINY, s.c_str(), 0),
                 r.y + 15, TG_DIM);
     }
     r.y += 34;
     r.height -= 34;
     if (a.lyrics) {
-        if (tg_area(&a.ui, FIELD_ID + F_LYRICS, {r.x + 6, r.y + 8, r.width - 18, r.height - 18},
-                    a.now.f[F_LYRICS], "Type the words, or paste them.", &a.lyricsScroll))
-            edited = FIELD_ID + F_LYRICS;
-        remember();
+        const Rectangle box = {r.x + 6, r.y + 8, r.width - 18, r.height - 18};
+        if (several) {
+            tg_panel(box, TG_PANEL, TG_BORDER);
+            tg_text_center(&a.ui, TG_F_SMALL, "Every song has its own words.", box.x + box.width / 2, box.y + box.height / 2 - 20, TG_TEXT);
+            tg_text_center(&a.ui, TG_F_SMALL, "Pick one from the list.", box.x + box.width / 2, box.y + box.height / 2 + 4, TG_DIM);
+            return;
+        }
+        std::string words = al.view().f[F_LYRICS];
+        if (tg_area(&a.ui, FIELD_ID + F_LYRICS, box, words, "Type the words, or paste them.", &a.lyricsScroll))
+            al.setField(F_LYRICS, words, FIELD_ID + F_LYRICS, GetTime());
         return;
     }
 
@@ -606,8 +809,27 @@ void fieldsPane(App &a, Rectangle r)
     float y = r.y + 8;
 
     auto field = [&](int f, float x, float w, const char *label, const char *hint) {
-        tg_text_spaced(&a.ui, TG_F_TINY, label, x, y, a.now.f[f] != a.disk.f[f] ? TG_AMBER : TG_DIM);
-        if (tg_field(&a.ui, FIELD_ID + f, {x, y + 14, w, 28}, a.now.f[f], hint)) edited = FIELD_ID + f;
+        tg_text_spaced(&a.ui, TG_F_TINY, label, x, y, al.changed(f) ? TG_AMBER : TG_DIM);
+        const Rectangle box = {x, y + 14, w, 28};
+        if (several && f == F_TITLE) {
+            tg_panel(box, TG_PANEL, TG_BORDER);
+            tg_text(&a.ui, TG_F_SMALL, fit(a, TG_F_SMALL, "each its own; pick a song from the list", w - 12).c_str(), x + 6, y + 20, TG_DIM);
+            return;
+        }
+        if (several && f == F_TRACK) {
+            if (tg_button(&a.ui, 33, box, "1 2 3", 1)) al.number();
+            if (!tg_ui_blocked(&a.ui) && CheckCollisionPointRec(GetMousePosition(), box))
+                tg_tip(&a.ui, "number these %d songs in the order of the list", al.count());
+            return;
+        }
+        std::string text = al.view().f[f], differ;
+        if (al.various(f)) {
+            differ = fit(a, TG_F_SMALL, w < 80 ? "..." : "various: " + al.variety(f), w - 12);
+            hint = differ.c_str();
+            if (!tg_ui_blocked(&a.ui) && CheckCollisionPointRec(GetMousePosition(), box))
+                tg_tip(&a.ui, "these songs differ here: %s. Type to give them all the same.", fit(a, TG_F_TINY, al.variety(f), 260).c_str());
+        }
+        if (tg_field(&a.ui, FIELD_ID + f, box, text, hint)) al.setField(f, text, FIELD_ID + f, GetTime());
     };
     auto of = [&](float x) { tg_text(&a.ui, TG_F_SMALL, "of", x, y + 20, TG_DIM); };
 
@@ -636,8 +858,6 @@ void fieldsPane(App &a, Rectangle r)
     field(F_COMPOSER, x + half + 12, half, "COMPOSER", nullptr);
     y += rowH;
     field(F_COMMENT, x, w, "COMMENT", nullptr);
-
-    remember();
 }
 
 void savePane(App &a, Rectangle r)
@@ -651,10 +871,12 @@ void savePane(App &a, Rectangle r)
     const float y = r.y + 10;
     if (a.job) {
         const Job &j = *a.job;
-        tg_text(&a.ui, TG_F_SMALL, ((j.converting ? "Converting to " : "Saving ") + fileName(j.dst)).c_str(), x, y + 4, TG_TEXT);
-        if (j.converting) {
-            tg_progress({x, y + 34, r.width - 230, 14}, j.prog.frac, TG_ACCENT);
-            if (tg_button(&a.ui, 40, {r.width - 200, y + 27, 90, 28}, "CANCEL", !j.prog.cancel)) a.job->prog.cancel = true;
+        const int at = j.b.at, total = j.b.total;
+        const std::string how = total > 1 ? fmtStr("  %d of %d", std::min(at + 1, total), total) : "";
+        tg_text(&a.ui, TG_F_SMALL, fit(a, TG_F_SMALL, j.label, r.width - 260).append(how).c_str(), x, y + 4, TG_TEXT);
+        if (j.kind == J_CONVERT || total > 1) {
+            tg_progress({x, y + 34, r.width - 230, 14}, (at + j.b.one.frac) / std::max(1, total), TG_ACCENT);
+            if (tg_button(&a.ui, 40, {r.width - 200, y + 27, 90, 28}, "CANCEL", !j.b.one.cancel)) a.job->b.one.cancel = true;
         }
         return;
     }
@@ -667,7 +889,16 @@ void savePane(App &a, Rectangle r)
         x += w + 5;
         return hit;
     };
-    if (a.info.taggable) {
+    /* What is true of all of them. */
+    bool taggable = false, copy = a.format >= 0, lossy = false;
+    for (int i = 0; i < a.al.size(); i++) {
+        const AudioInfo &k = a.al.songs()[i].info;
+        taggable |= k.taggable;
+        if (!a.al.selected(i)) continue;
+        copy = copy && isCopy(k, a.format);
+        lossy |= !k.lossless;
+    }
+    if (taggable) {
         if (chip(41, "AS IS", a.format < 0, y)) a.format = -1;
         x += 7;
     }
@@ -677,12 +908,14 @@ void savePane(App &a, Rectangle r)
     x = r.x + 76;
     const float y2 = y + 38;
     if (a.format < 0) {
-        tg_text(&a.ui, TG_F_TINY, "The same file, with new tags. The sound is not touched.", x, y2 + 8, TG_TIP);
+        tg_text(&a.ui, TG_F_TINY, a.many() ? "The same files, with new tags. The sound is not touched."
+                                               : "The same file, with new tags. The sound is not touched.", x, y2 + 8, TG_TIP);
         return;
     }
     const FormatInfo &f = formatInfo(a.format);
-    if (isCopy(a.info, a.format)) {
-        tg_text(&a.ui, TG_F_TINY, ("It is already " + a.info.codecLabel + ", so the sound is copied over exactly.").c_str(), x, y2 + 8, TG_TIP);
+    const std::string codec = a.song().info.codecLabel;
+    if (copy) {
+        tg_text(&a.ui, TG_F_TINY, ((a.al.count() > 1 ? "They are already " : "It is already ") + codec + ", so the sound is copied over exactly.").c_str(), x, y2 + 8, TG_TIP);
         return;
     }
     if (!f.lossless) {
@@ -692,17 +925,25 @@ void savePane(App &a, Rectangle r)
         x += 6;
     }
     std::string note = f.lossless ? f.note : qualityLabel(a.format, a.quality) + ", " + f.note;
-    if (f.lossless && !a.info.lossless) note = "bigger, not better: what " + a.info.codecLabel + " threw away stays gone";
+    if (f.lossless && lossy) note = "bigger, not better: what " + (a.al.count() > 1 ? "was" : codec + " threw") + (a.al.count() > 1 ? " thrown away stays gone" : " away stays gone");
     tg_text_clip(&a.ui, TG_F_TINY, note.c_str(), x, y2 + 8, r.x + r.width - 92 - x, TG_TIP);
 }
 
 void emptyPane(App &a, Rectangle r)
 {
     const float cx = r.x + r.width / 2, cy = r.y + r.height / 2 - 40;
-    tarr({cx, cy}, 84, GetTime() - a.statusAt < 6 && a.bad ? MOOD_SORRY : MOOD_LEVEL);
+    tarr({cx, cy}, 84, a.job ? MOOD_BUSY : GetTime() - a.statusAt < 6 && a.bad ? MOOD_SORRY : MOOD_LEVEL);
+    if (a.job) {
+        const int at = a.job->b.at, total = std::max(1, (int)a.job->b.total);
+        tg_text_center(&a.ui, TG_F_BODY, fit(a, TG_F_BODY, a.job->label, r.width - 40).c_str(), cx, cy + 96, TG_TEXT);
+        tg_progress({cx - 150, cy + 130, 300, 14}, (float)at / total, TG_ACCENT);
+        if (tg_button(&a.ui, 40, {cx - 50, cy + 158, 100, 30}, "CANCEL", !a.job->b.one.cancel)) a.job->b.one.cancel = true;
+        return;
+    }
     tg_text_center(&a.ui, TG_F_BODY, "Nothing to label.", cx, cy + 96, TG_TEXT);
-    tg_text_center(&a.ui, TG_F_SMALL, "Drop a song on the window. Any kind.", cx, cy + 126, TG_DIM);
-    if (tg_button(&a.ui, 30, {cx - 60, cy + 158, 120, 30}, "OPEN...", 1)) openDialog(a);
+    tg_text_center(&a.ui, TG_F_SMALL, "Drop a song on the window, or a folder of them.", cx, cy + 126, TG_DIM);
+    if (tg_button(&a.ui, 30, {cx - 134, cy + 158, 130, 30}, "SONG...", 1)) openDialog(a, false);
+    if (tg_button(&a.ui, 36, {cx + 4, cy + 158, 130, 30}, "FOLDER...", 1)) openDialog(a, true);
 }
 
 /* ------------------------------------------------------------------ *
@@ -721,14 +962,15 @@ Rectangle modalBox(float w, float h)
 void confirmModal(App &a)
 {
     const Rectangle r = modalBox(470, 128);
-    tg_text(&a.ui, TG_F_SMALL, "These tags have not been saved.", r.x + 18, r.y + 18, TG_TEXT);
-    tg_text_clip(&a.ui, TG_F_TINY, fileName(a.path).c_str(), r.x + 18, r.y + 42, r.width - 36, TG_DIM);
+    tg_text(&a.ui, TG_F_SMALL, a.al.dirtyCount() > 1 ? fmtStr("%d songs have not been saved.", a.al.dirtyCount()).c_str() : "These tags have not been saved.", r.x + 18, r.y + 18, TG_TEXT);
+    tg_text_clip(&a.ui, TG_F_TINY, (a.many() ? a.name : fileName(a.song().path)).c_str(), r.x + 18, r.y + 42, r.width - 36, TG_DIM);
     const float y = r.y + r.height - 42;
-    const bool inPlace = a.info.taggable;
+    const auto &v = a.al.songs();
+    const bool inPlace = std::any_of(v.begin(), v.end(), [](const Track &t) { return t.dirty() && t.info.taggable; });
     if (tg_button(&a.ui, 80, {r.x + 18, y, 130, 28}, "DISCARD", 1)) {
         a.modal = M_NONE;
         if (a.quitAfter) { a.quit = true; return; }
-        const std::string p = a.pending;
+        const std::vector<std::string> p = a.pending;
         a.pending.clear();
         load(a, p);
         return;
@@ -816,7 +1058,7 @@ void cropModal(App &a)
 
     if (tg_button(&a.ui, 72, {r.x + 84, y, 140, 28}, "WHOLE PICTURE", 1)) {
         a.modal = M_NONE;
-        setCover(a, a.cropOf);
+        a.al.setCover(a.cropOf);
         return;
     }
     if (tg_button(&a.ui, 73, {r.x + r.width - 208, y, 92, 28}, "CANCEL", 1) || IsKeyPressed(KEY_ESCAPE)) {
@@ -826,12 +1068,12 @@ void cropModal(App &a)
     if (tg_button_lit(&a.ui, 74, {r.x + r.width - 106, y, 92, 28}, "CROP", 1) || IsKeyPressed(KEY_ENTER)) {
         a.modal = M_NONE;
         const Square at = {(int)std::lround(a.cropX - a.cropSide / 2), (int)std::lround(a.cropY - a.cropSide / 2), side};
-        const CoverPtr c = a.now.cover;
+        const CoverPtr c = a.al.view().cover;
         if (c->whole && c->crop.x == at.x && c->crop.y == at.y && c->crop.side == at.side) return;
         std::string err;
         const CoverPtr cut = cropCover(a.cropOf, at, &err);
         if (!cut) { say(a, err, MOOD_SORRY); return; }
-        setCover(a, cut);
+        a.al.setCover(cut);
         say(a, fmtStr("cropped to %dx%d", cut->w, cut->h));
     }
 }
@@ -885,8 +1127,8 @@ void aboutModal(App &a, Texture2D logo)
         tg_text(&a.ui, TG_F_TITLE, TG_NAME " " TG_VERSION, lx, y, TG_TEXT);
         y += 40;
         const char *lines[] = {"Titles, artists and a picture, on any song.", "",
-                               "Tab         next field", "Ctrl+O      open", "Ctrl+S      save",
-                               "Ctrl+Z      undo", "Ctrl+L      lyrics", "", "S. Tarr is BENCO's audio/visual person.",
+                               "Tab         next field", "Ctrl+O      open a song (Shift: a folder)", "Ctrl+S      save",
+                               "Ctrl+Z      undo", "Ctrl+L      lyrics", "Ctrl+Down   next song in the folder", "", "S. Tarr is BENCO's audio/visual person.",
                                "They label things. The things stay labelled."};
         for (const char *l : lines) { tg_text(&a.ui, TG_F_SMALL, l, lx, y, TG_DIM); y += 20; }
         return;
@@ -928,22 +1170,36 @@ void keys(App &a)
     const bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) ||
                       IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER);
     const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-    if (ctrl && IsKeyPressed(KEY_O)) { openDialog(a); return; }
-    if (!a.open || a.job) return;
+    if (ctrl && IsKeyPressed(KEY_O)) { if (!a.job) openDialog(a, shift); return; }
+    if (!a.open() || a.job) return;
     auto press = [](int k) { return IsKeyPressed(k) || IsKeyPressedRepeat(k); };
     if (ctrl && IsKeyPressed(KEY_S)) save(a);
-    if (ctrl && press(KEY_Z)) { if (shift) step(a, a.redo, a.undo); else step(a, a.undo, a.redo); }
-    if (ctrl && press(KEY_Y)) step(a, a.redo, a.undo);
+    if (ctrl && press(KEY_Z)) step(a, !shift);
+    if (ctrl && press(KEY_Y)) step(a, false);
     if (ctrl && IsKeyPressed(KEY_L)) showLyrics(a, !a.lyrics);
-    if (IsKeyPressed(KEY_ESCAPE) || (IsKeyPressed(KEY_ENTER) && a.ui.focus && !a.lyrics)) a.ui.focus = 0;
+    if (a.many()) {
+        /* From wherever the selection is, by one. */
+        const int by = press(KEY_DOWN) ? 1 : press(KEY_UP) ? -1 : 0;
+        if (by && (ctrl || !a.ui.focus)) goTo(a, a.al.one() < 0 ? a.al.firstSelected() : a.al.one() + by);
+        if (ctrl && IsKeyPressed(KEY_A) && !a.ui.focus) a.al.selectAll();
+    }
+    if (IsKeyPressed(KEY_ESCAPE)) a.ui.focus = 0;
+    if (IsKeyPressed(KEY_ENTER) && a.ui.focus && !a.lyrics) {
+        /* Down the album, one title after another. */
+        if (a.many() && a.al.one() >= 0 && a.al.one() + 1 < a.al.size()) goTo(a, a.al.one() + 1);
+        else a.ui.focus = 0;
+    }
     if (press(KEY_TAB) && a.lyrics) {
-        a.ui.focus = FIELD_ID + F_LYRICS;
+        if (a.al.count() == 1) a.ui.focus = FIELD_ID + F_LYRICS;
     } else if (press(KEY_TAB)) {
         enum { F_COUNT = F_LYRICS };   /* the ones with a box of their own here */
         int f = a.ui.focus - FIELD_ID;
         if (f < 0 || f >= F_COUNT) f = shift ? F_COUNT - 1 : 0;
         else f = (f + (shift ? F_COUNT - 1 : 1)) % F_COUNT;
-        tg_field_focus(&a.ui, FIELD_ID + f, a.now.f[f]);
+        /* Neither is there to type in when there are several songs. */
+        if (a.al.count() > 1 && f == F_TITLE) f = shift ? F_COUNT - 1 : F_ARTIST;
+        if (a.al.count() > 1 && f == F_TRACK) f = shift ? F_ALBUMARTIST : F_TRACKS;
+        tg_field_focus(&a.ui, FIELD_ID + f, a.al.view().f[f]);
     }
 }
 
@@ -994,7 +1250,8 @@ int run(const std::vector<std::string> &files, const char *shot, int shotAfter)
 
     for (int frame = 0; !a.quit; frame++) {
         if (WindowShouldClose() && a.modal != M_CONFIRM) {
-            if (a.job) say(a, "Still writing. It closes when that is done, or cancel it."), a.quitAfter = true;
+            if (a.job && a.job->kind == J_READ) break;
+            else if (a.job) say(a, "Still writing. It closes when that is done, or cancel it."), a.quitAfter = true;
             else if (a.dirty()) { a.quitAfter = true; a.modal = M_CONFIRM; a.ui.focus = 0; }
             else break;
         }
@@ -1013,13 +1270,19 @@ int run(const std::vector<std::string> &files, const char *shot, int shotAfter)
         ClearBackground(TG_BG);
         a.ui.suppress = a.modal != M_NONE;
         toolbar(a, W);
-        if (a.open) {
+        if (a.open()) {
             const float bottom = H - STATUS_H - SAVE_H, h = bottom - TOOLBAR_H;
             /* A wide window gives some of itself to the picture. */
-            const float left = std::max((float)LEFT_W, std::min(W * 0.4f, h - 100));
-            coverPane(a, {0, TOOLBAR_H, left, h});
+            const float left = std::max((float)LEFT_W, a.many() ? std::min(W * 0.4f, 560.0f) : std::min(W * 0.4f, h - 100));
             /* While something is being written the fields are only shown. */
             if (a.job) a.ui.suppress = 1;
+            if (a.many()) {
+                const float under = 154;
+                listPane(a, {0, TOOLBAR_H, left, h - under});
+                coverPane(a, {0, bottom - under, left, under});
+            } else {
+                coverPane(a, {0, TOOLBAR_H, left, h});
+            }
             fieldsPane(a, {left, TOOLBAR_H, W - left, h});
             a.ui.suppress = a.modal != M_NONE;
             savePane(a, {0, bottom, W, SAVE_H});
@@ -1042,7 +1305,7 @@ int run(const std::vector<std::string> &files, const char *shot, int shotAfter)
         tg_cursor_apply(&a.ui);
         EndDrawing();
         if (frame == 0) emit("first frame");
-        if (shot && frame >= shotAfter) {
+        if (shot && frame >= shotAfter && !a.job) {
             /* Not TakeScreenshot, which drops the folder off the name. */
             Image im = LoadImageFromScreen();
             const bool ok = ExportImage(im, shot);
@@ -1052,7 +1315,7 @@ int run(const std::vector<std::string> &files, const char *shot, int shotAfter)
         }
     }
 
-    if (a.job) { a.job->prog.cancel = true; a.job->th.join(); }
+    if (a.job) { a.job->b.one.cancel = true; a.job->th.join(); }
     if (a.tex.id) UnloadTexture(a.tex);
     if (a.cropTex.id) UnloadTexture(a.cropTex);
     if (logo.id) UnloadTexture(logo);
@@ -1078,8 +1341,8 @@ int main(int argc, char **argv)
         const std::string s = argv[i];
         if (s == "--version" || s == "-v") { printf("%s %s\n", TG_NAME, TG_VERSION); return 0; }
         if (s == "--help" || s == "-h") {
-            printf("%s %s - a tag editor for one song at a time\n\n"
-                   "  benctagger [SONG] [PICTURE]\n\n"
+            printf("%s %s - titles, artists and a picture, on any song\n\n"
+                   "  benctagger [SONG or FOLDER]... [PICTURE]\n\n"
                    "  --shot FILE.png    draw a few frames, write a screenshot, exit\n"
                    "  --frames N         how many frames first (default 60)\n"
                    "  --timing           print how long each part of starting up took\n"

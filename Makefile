@@ -28,7 +28,7 @@ else
   EXE :=
 endif
 
-CORE_SRC := $(addprefix src/core/,tg_file.cpp tg_image.cpp tg_tags.cpp tg_convert.cpp tg_stb.cpp)
+CORE_SRC := $(addprefix src/core/,tg_file.cpp tg_image.cpp tg_tags.cpp tg_convert.cpp tg_album.cpp tg_stb.cpp)
 CORE_OBJ := $(CORE_SRC:.cpp=.o)
 CORE_LIB := libbenctagger.a
 
@@ -130,7 +130,7 @@ $(STAMP): FORCE
 # libraries only those stay DLLs.
 ifeq ($(OS),Windows_NT)
   GUI_RES  := src/gui/benctagger.res.o
-  WIN_LIBS := -lcomdlg32 -lshell32
+  WIN_LIBS := -lcomdlg32 -lshell32 -lole32 -luuid
   GUI_LINK := -mwindows -static -static-libgcc -static-libstdc++
   ifeq ($(DEP_FROM),pkg-config)
     DEP_LINK := -Wl,-Bdynamic $(DEP_LIBS) -Wl,-Bstatic

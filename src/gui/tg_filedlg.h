@@ -10,7 +10,8 @@
  * platform gets the dialog it already has, and nothing is linked that the
  * system does not already ship:
  *
- *   Windows   GetOpenFileName / GetSaveFileName from comdlg32, part of the OS
+ *   Windows   GetOpenFileName / GetSaveFileName from comdlg32, part of the OS,
+ *             and IFileOpenDialog for a folder, which those cannot ask for
  *   macOS     NSOpenPanel and NSSavePanel, in tg_filedlg_mac.mm
  *   Unix      zenity or kdialog, whichever is installed
  *
@@ -48,6 +49,9 @@ enum {
 int tg_open_dialog(void *owner, const char *title, const char *startDir,
                    const char *filterDesc, const char *exts, int multiple,
                    char *out, size_t cap);
+
+/* A folder. */
+int tg_folder_dialog(void *owner, const char *title, const char *startDir, char *out, size_t cap);
 
 int tg_save_dialog(void *owner, const char *title, const char *defaultName,
                    const char *filterDesc, const char *ext, char *out, size_t cap);

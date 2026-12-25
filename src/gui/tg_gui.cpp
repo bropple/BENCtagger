@@ -933,7 +933,8 @@ int tg_area(tg_ui *ui, int id, Rectangle r, std::string &text, const char *hint,
 
         int row = row_of(ui->caret);
         const int page = std::max(1, (int)((r.height - pad * 2) / rowH) - 1);
-        const int by = field_pressed(KEY_UP) ? -1 : field_pressed(KEY_DOWN) ? 1 :
+        /* With Ctrl they belong to the window. */
+        const int by = ctrl ? 0 : field_pressed(KEY_UP) ? -1 : field_pressed(KEY_DOWN) ? 1 :
                        field_pressed(KEY_PAGE_UP) ? -page : field_pressed(KEY_PAGE_DOWN) ? page : 0;
         if (by) {
             if (column < 0) column = x_of((*rows)[row], ui->caret);

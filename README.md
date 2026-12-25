@@ -8,7 +8,7 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-78b946)](LICENSE)
 
 Fill in what a song is called, who made it and what the cover looks like. Drop a
-song on the window, drop a picture on it, type, save.
+song on the window, or a folder of them, drop a picture on it, type, save.
 
 ![the BENCtagger window](docs/gui.png)
 
@@ -33,6 +33,7 @@ The apps are not signed, so the first launch takes an extra step:
 ```
 make
 ./benctagger                      # or: ./benctagger song.mp3 cover.webp
+                                  # or: ./benctagger folder/
 ```
 
 * **Tab** goes to the next field, **Ctrl+S** saves, **Ctrl+Z** undoes. A label
@@ -50,7 +51,24 @@ make
   again.
 * A file that cannot hold tags - AC-3, a Sun .au - opens anyway, set to convert.
 
-One file at a time. Folders are next.
+## A whole folder
+
+![a folder open in BENCtagger](docs/folder.png)
+
+**FOLDER**, or drop one on the window, or drop several songs. They are listed on
+the left, all of them selected, and what you type goes on the selected ones.
+
+* Where the songs differ a field says **various**, and stays that way unless you
+  type in it.
+* Titles, track numbers and lyrics belong to one song: click it in the list.
+  **Enter** goes to the same field of the next song, and so does **Ctrl+Down**.
+* An album with two genres: select the songs of one with **Shift** or **Ctrl**,
+  type it, then the others.
+* **1 2 3** numbers the selected songs in the order they are listed.
+* **SAVE** writes every song that changed. Converting makes new files of the
+  selected ones, in a folder named after the format.
+* Folders inside the folder are left alone, apart from **CD1**, **Disc 2** and
+  the like.
 
 ## What it is careful about
 

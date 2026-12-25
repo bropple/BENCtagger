@@ -6,6 +6,7 @@ src/core/   no raylib, no window
   tg_image     any picture -> RGBA -> JPEG or PNG
   tg_tags      reading and writing tags (TagLib)
   tg_convert   sound from one kind of file into another (libav)
+  tg_album     several songs: which are selected, what they agree on, undo
 src/gui/
   main         the window
   tg_gui       theme and widgets, from BENCsnip
@@ -52,20 +53,16 @@ side, which is why the static build uses 8.
 A JPEG with an EXIF orientation is re-encoded upright, because players show the
 pixels and ignore the instruction.
 
-## Folders, later
+## Folders
 
-Nothing in the core holds state. A track is a path and a `Tags`; `readTrack`,
-`saveTags` and `convert` can be called in a loop, or from several threads on
-different files. Folder mode is then:
+`Album` is a list of songs and which are selected; one song is an album of one,
+so there is only one way through the window. Every edit is "set this field on the
+selected songs", and an undo step holds just the songs it touched. Nothing needs
+to know which fields differ from song to song: `saveTags` writes only
+differences, so a "various" nobody typed in is never written.
 
-* read every file, and show a field's value where they agree and "(various)"
-  where they do not;
-* title and track number stay per file, in a list;
-* save by building each file's `after` from its own `before` plus only the
-  fields that were edited. `saveTags` already writes only differences, so a
-  "(various)" nobody touched needs no special case.
-
-The window keeps one `Tags`; that is the part that has to become a vector.
+Songs with the same picture share one `Cover`, which is how the album knows they
+have the same one.
 
 ## The icon
 

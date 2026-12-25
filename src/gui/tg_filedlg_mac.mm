@@ -152,6 +152,33 @@ int tg_open_dialog(void *owner, const char *title, const char *startDir,
     }
 }
 
+int tg_folder_dialog(void *owner, const char *title, const char *startDir, char *out, size_t cap)
+{
+    (void)owner;
+    if (!out || cap < 2) return TG_DLG_CANCELLED;
+    out[0] = '\0';
+
+    @autoreleasepool {
+        NSOpenPanel *p = [NSOpenPanel openPanel];
+        p.canChooseFiles = NO;
+        p.canChooseDirectories = YES;
+        p.allowsMultipleSelection = NO;
+        p.resolvesAliases = YES;
+
+        NSString *t = str(title);
+        if (t) p.message = t;
+        set_location(p, startDir);
+
+        come_forward();
+        if ([p runModal] != NSModalResponseOK) return TG_DLG_CANCELLED;
+
+        const char *s = p.URL.path.fileSystemRepresentation;
+        if (!s || !*s) return TG_DLG_CANCELLED;
+        snprintf(out, cap, "%s", s);
+        return TG_DLG_OK;
+    }
+}
+
 int tg_save_dialog(void *owner, const char *title, const char *defaultName,
                    const char *filterDesc, const char *ext, char *out, size_t cap)
 {

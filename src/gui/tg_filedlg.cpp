@@ -34,6 +34,7 @@ using std::strlen;
 
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 
 void tg_attach_console(void)
 {
@@ -150,6 +151,39 @@ int tg_open_dialog(void *owner, const char *title, const char *startDir, const c
     return run_dialog(owner, title, startDir, "", filterDesc, exts, false, out, cap);
 }
 
+int tg_folder_dialog(void *owner, const char *title, const char *startDir, char *out, size_t cap)
+{
+    if (!out || cap < 2) return TG_DLG_CANCELLED;
+    int rc = TG_DLG_UNAVAILABLE;
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog *d = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog, (void **)&d))) {
+        rc = TG_DLG_CANCELLED;
+        DWORD how = 0;
+        d->GetOptions(&how);
+        d->SetOptions(how | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+        d->SetTitle(wide(title).c_str());
+        IShellItem *at = nullptr;
+        const std::wstring dir = wide(startDir);
+        if (dir.size() > 1 && SUCCEEDED(SHCreateItemFromParsingName(dir.c_str(), nullptr, IID_IShellItem, (void **)&at))) {
+            d->SetFolder(at);
+            at->Release();
+        }
+        IShellItem *got = nullptr;
+        PWSTR name = nullptr;
+        if (d->Show((HWND)owner) == S_OK && SUCCEEDED(d->GetResult(&got))) {
+            if (SUCCEEDED(got->GetDisplayName(SIGDN_FILESYSPATH, &name))) {
+                if (narrow(name, out, cap)) rc = TG_DLG_OK;
+                CoTaskMemFree(name);
+            }
+            got->Release();
+        }
+        d->Release();
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    return rc;
+}
+
 int tg_save_dialog(void *owner, const char *title, const char *defaultName, const char *filterDesc,
                    const char *ext, char *out, size_t cap)
 {
@@ -234,6 +268,21 @@ int tg_open_dialog(void *owner, const char *title, const char *startDir, const c
         cmd = "kdialog --title " + quote(title) +
               (multiple ? " --multiple --separate-output" : "") + " --getopenfilename " + quote(dir) +
               " " + quote(patterns(exts) + "|" + filterDesc) + " 2>/dev/null";
+    else
+        return TG_DLG_UNAVAILABLE;
+    return read_all(cmd.c_str(), out, cap) ? TG_DLG_OK : TG_DLG_CANCELLED;
+}
+
+int tg_folder_dialog(void *owner, const char *title, const char *startDir, char *out, size_t cap)
+{
+    (void)owner;
+    if (!out || cap < 2) return TG_DLG_CANCELLED;
+    const std::string dir = startDir && *startDir ? startDir : ".";
+    std::string cmd;
+    if (have("zenity"))
+        cmd = "zenity --file-selection --directory --title=" + quote(title) + " --filename=" + quote(dir + "/") + " 2>/dev/null";
+    else if (have("kdialog"))
+        cmd = "kdialog --title " + quote(title) + " --getexistingdirectory " + quote(dir) + " 2>/dev/null";
     else
         return TG_DLG_UNAVAILABLE;
     return read_all(cmd.c_str(), out, cap) ? TG_DLG_OK : TG_DLG_CANCELLED;

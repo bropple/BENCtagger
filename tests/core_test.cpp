@@ -7,6 +7,7 @@
  * original alone.
  */
 
+#include "tg_album.h"
 #include "tg_av.h"
 #include "tg_convert.h"
 #include "tg_file.h"
@@ -21,6 +22,7 @@
 #include <tvariant.h>
 #include <unsynchronizedlyricsframe.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -508,6 +510,120 @@ static void testConvert()
           !readTrack("media", &a, &t, &err), "opened something that is not a song");
 }
 
+/* A folder: what is in it, what it says, and that an edit goes where it was
+ * meant to and nowhere else. */
+static void testAlbum()
+{
+    printf("albums\n");
+    CHECK(naturalLess("2 b", "10 a") && naturalLess("a02", "a3") && !naturalLess("a10", "A9") &&
+          naturalLess("a", "a1") && !naturalLess("a", "a") && naturalLess("01", "1") != naturalLess("1", "01"), "natural order");
+    if (!have("t.mp3") || !have("t.flac") || !have("t.au")) return;
+    std::string err;
+    const fs::path d = fs::path(g_dir) / "album";
+    fs::create_directories(d / "CD 2");
+    fs::create_directories(d / "scans");
+    auto put = [&](const char *from, const fs::path &to) { fs::copy_file(fs::path("media") / from, d / to); };
+    put("t.mp3", "10 ten.mp3");
+    put("t.flac", "2 two.flac");
+    put("t.mp3", "1 one.MP3");
+    put("t.mp3", "._1 one.mp3");
+    put("quad.png", "cover.png");
+    put("quad.png", "broken.mp3");
+    put("t.mp3", "scans/not.mp3");
+    put("t.mp3", "CD 2/1 more.mp3");
+    const std::string dir = utf8(d);
+    auto names = [](const std::vector<Track> &v) { std::string s; for (const Track &t : v) s += fileStem(t.path) + "|"; return s; };
+
+    std::vector<std::string> in = songsIn(dir, &err), skipped;
+    CHECK(in.size() == 5 && err.empty(), "%d songs: %s", (int)in.size(), err.c_str());
+    CHECK(songsIn(dir + "/scans", &err).size() == 1, "%s", err.c_str());
+    fs::create_directories(d / "none" / "sub");
+    CHECK(songsIn(dir + "/none", &err).empty() && err.find("folders") != std::string::npos, "%s", err.c_str());
+    CHECK(songsIn(dir + "/nope", &err).empty() && !err.empty(), "a folder that is not there");
+    Batch b;
+    Album a;
+    a.set(readTracks(in, &b, &skipped));
+    CHECK(names(a.songs()) == "1 one|2 two|10 ten|1 more|" && skipped.size() == 1, "%s, %d skipped", names(a.songs()).c_str(), (int)skipped.size());
+    CHECK(a.count() == 4 && a.one() == -1 && !a.dirtyCount(), "all selected and clean");
+
+    /* One title each, two genres, one of everything else. */
+    const CoverPtr pic = makeCoverFromFile("media/quad.jpg", &err);
+    a.setField(F_ALBUM, "Al", 1, 0);
+    a.setField(F_ALBUM, "Alb", 1, 1);
+    a.setField(F_DATE, "1999", 2, 1.1);
+    a.setCover(pic);
+    a.number();
+    a.select(1, 2);
+    a.setField(F_GENRE, "Jazz");
+    a.select(0);
+    a.setField(F_GENRE, "Rock");
+    for (int i = 0; i < 4; i++) { a.select(i); a.setField(F_TITLE, "T" + std::to_string(i)); }
+    a.setField(F_LYRICS, "la\nla");
+    CHECK(a.one() == 3 && a.view().f[F_LYRICS] == "la\nla" && a.view().f[F_TRACK] == "4", "one song");
+    a.selectAll();
+    CHECK(a.view().f[F_ALBUM] == "Alb" && a.view().f[F_TRACKS] == "4" && a.view().cover == pic, "what they agree on");
+    CHECK(a.various(F_TITLE) && a.various(F_TRACK) && a.various(F_LYRICS) && a.view().f[F_TITLE].empty() && !a.various(F_DATE), "what they do not");
+    CHECK(a.variety(F_GENRE) == "Rock, Jazz, (none)", "%s", a.variety(F_GENRE).c_str());
+    CHECK(a.changed(F_ALBUM) && !a.changed(F_COMPOSER) && a.dirtyCount() == 4, "changed");
+    a.toggle(0);
+    CHECK(a.count() == 3 && a.variety(F_GENRE) == "Jazz, (none)", "toggle");
+    a.select(2);
+    a.toggle(2);
+    CHECK(a.count() == 1, "nothing selected");
+
+    /* Undo goes to the songs it changes, and comes all the way back. */
+    CHECK(a.undo() == -1 && a.one() == 3 && a.view().f[F_LYRICS].empty(), "undo the words");
+    CHECK(a.undo() == 1 && a.one() == 3 && a.view().f[F_TITLE].empty(), "undo a title");
+    int steps = 2;
+    while (a.canUndo()) { a.undo(); steps++; }
+    CHECK(steps == 11 && !a.dirtyCount() && a.count() == 4, "%d steps, %d dirty", steps, a.dirtyCount());
+    while (a.canRedo()) a.redo();
+    CHECK(a.dirtyCount() == 4 && a.view().f[F_LYRICS] == "la\nla", "redo");
+    a.revert();
+    CHECK(!a.dirtyCount(), "revert");
+    a.undo();
+    CHECK(a.dirtyCount() == 4, "undo a revert");
+
+    /* Saved, and one that cannot be does not stop the others. */
+    std::vector<Track> songs = a.songs();
+    songs[1].path = dir + "/gone.flac";
+    std::vector<Item> items(4);
+    for (int i = 0; i < 4; i++) items[i].song = i;
+    writeTracks(songs, &items, -1, Q_GOOD, &b);
+    CHECK(items[0].ok && !items[1].ok && !items[1].err.empty() && items[2].ok && items[3].ok, "%s", items[1].err.c_str());
+    a.saved(items);
+    CHECK(a.dirtyCount() == 1 && !a.canUndo(), "%d still dirty", a.dirtyCount());
+    std::vector<Item> rest(1);
+    rest[0].song = 1;
+    writeTracks(a.songs(), &rest, -1, Q_GOOD, &b);
+    a.saved(rest);
+    CHECK(!a.dirtyCount(), "%s", rest[0].err.c_str());
+
+    /* Read again: by number now, and four copies of a picture are one. */
+    in = songsIn(dir, &err);
+    std::reverse(in.begin(), in.end());
+    a.set(readTracks(in, &b, &skipped));
+    CHECK(names(a.songs()) == "1 one|2 two|10 ten|1 more|", "%s", names(a.songs()).c_str());
+    CHECK(!a.coversDiffer() && a.view().cover && a.view().cover->bytes == pic->bytes, "one picture");
+    CHECK(a.variety(F_GENRE) == "Rock, Jazz, (none)" && a.view().f[F_DATE] == "1999", "%s", a.variety(F_GENRE).c_str());
+    for (int i = 0; i < 4; i++) CHECK(a.songs()[i].now.f[F_TITLE] == "T" + std::to_string(i), "title %d", i);
+
+    /* Into another format, in a folder of its own, twice. */
+    for (int k = 0; k < 2; k++) {
+        std::vector<Item> to(4);
+        for (int i = 0; i < 4; i++) to[i].song = i;
+        writeTracks(a.songs(), &to, FMT_WAV, Q_GOOD, &b);
+        for (const Item &i : to) CHECK(i.ok && i.after.now.f[F_ALBUM] == "Alb", "%s", i.err.c_str());
+        CHECK(path(to[0].dst) == d / "WAV" / (k ? "1 one (2).wav" : "1 one.wav") && path(to[3].dst).parent_path() == d / "CD 2" / "WAV", "%s", to[0].dst.c_str());
+    }
+    CHECK(songsIn(dir, &err).size() == 5, "the converted ones joined the album");
+    b.one.cancel = true;
+    std::vector<Item> no(1);
+    writeTracks(a.songs(), &no, FMT_WAV, Q_GOOD, &b);
+    CHECK(!no[0].ok && no[0].err == "cancelled" && readTracks(in, &b, &skipped).empty(), "cancel");
+    fs::remove_all(d);
+}
+
 static void testNames()
 {
     printf("names\n");
@@ -528,6 +644,7 @@ int main()
     testTagging();
     testKept();
     testLyrics();
+    testAlbum();
     testPictures();
     testConvert();
     fs::remove_all(g_dir);
