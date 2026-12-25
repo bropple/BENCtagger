@@ -34,6 +34,14 @@ Track totals are the one place formats disagree: "3/12" in ID3, MP4 and APE, a
 TRACKTOTAL of its own in Vorbis comments. WMA has one artist, so several are
 joined there.
 
+## Lyrics
+
+ID3 holds lyrics once per language, and TagLib's property map turns two of those
+into something no player reads. So for ID3 they bypass the map and are written
+frame by frame. Elsewhere they are LYRICS, or whatever other name the file
+already had them under. Only plain lyrics are read; ID3's separate frame for
+timed ones (SYLT) is left alone.
+
 ## Pictures
 
 A HEIC from a phone is a grid of tiles and a rotation. ffmpeg's "best stream" is

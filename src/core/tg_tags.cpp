@@ -21,6 +21,7 @@
 #include <speexfile.h>
 #include <tpropertymap.h>
 #include <tvariant.h>
+#include <unsynchronizedlyricsframe.h>
 #include <vorbisfile.h>
 #include <wavfile.h>
 #include <xmfile.h>
@@ -35,9 +36,10 @@ namespace tg {
 namespace {
 
 /* TagLib's name for each field. The two totals have no key of their own: they
- * are half of "3/12" in some formats and a separate tag in others. */
+ * are half of "3/12" in some formats and a separate tag in others. Lyrics go
+ * by several names; see lyricsKey. */
 const char *KEY[F_COUNT] = {"TITLE", "ARTIST", "ALBUM", "ALBUMARTIST", "TRACKNUMBER", nullptr,
-                            "DISCNUMBER", nullptr, "DATE", "GENRE", "COMPOSER", "COMMENT"};
+                            "DISCNUMBER", nullptr, "DATE", "GENRE", "COMPOSER", "COMMENT", nullptr};
 
 /* Fields that may hold several values. They are shown with "; " between them
  * and split there again; a title with a semicolon in it is one title. */
@@ -68,7 +70,7 @@ bool isVorbis(TagLib::File *f)
 /* ID3 comes in versions, and the newest is not the most widely read. A file
  * that already has 2.4 keeps it; anything else gets 2.3, which everything
  * understands. 0 for files that do not use ID3v2. */
-int id3Version(TagLib::File *file)
+int id3Version(TagLib::File *file, TagLib::ID3v2::Tag **tag = nullptr)
 {
     using namespace TagLib;
     ID3v2::Tag *t = nullptr;
@@ -77,6 +79,7 @@ int id3Version(TagLib::File *file)
     else if (auto *f = dynamic_cast<RIFF::WAV::File *>(file)) { t = f->ID3v2Tag(); had = f->hasID3v2Tag(); }
     else if (auto *f = dynamic_cast<RIFF::AIFF::File *>(file)) { t = f->tag(); had = f->hasID3v2Tag(); }
     else return 0;
+    if (tag) *tag = t;
     return had && t && t->header() && t->header()->majorVersion() >= 4 ? 4 : 3;
 }
 
@@ -117,8 +120,108 @@ std::string first(const TagLib::PropertyMap &m, const char *key)
     return it == m.end() || it->second.isEmpty() ? "" : it->second.front().to8Bit(true);
 }
 
+/* ------------------------------------------------------------------ *
+ * Lyrics
+ * ------------------------------------------------------------------ */
+
+/* Files come with all three kinds of line ending. */
+std::string unixLines(const std::string &s)
+{
+    std::string o;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] != '\r') o += s[i];
+        else if (i + 1 == s.size() || s[i + 1] != '\n') o += '\n';
+    }
+    return o;
+}
+
+bool isLyricsKey(const TagLib::String &k)
+{
+    return k == "LYRICS" || k == "UNSYNCEDLYRICS" || k == "UNSYNCED LYRICS" || k.startsWith("LYRICS:");
+}
+
+/* The name the lyrics are under: everybody's first, then the one foobar2000
+ * and MusicBee use, then ID3's "LYRICS:whatever they were described as". */
+TagLib::String lyricsKey(const TagLib::PropertyMap &m)
+{
+    for (const char *k : {"LYRICS", "UNSYNCEDLYRICS", "UNSYNCED LYRICS"})
+        if (!trim(first(m, k)).empty()) return k;
+    for (const auto &p : m)
+        if (isLyricsKey(p.first) && !p.second.isEmpty()) return p.first;
+    return "LYRICS";
+}
+
+void eraseLyrics(TagLib::PropertyMap *m)
+{
+    std::vector<TagLib::String> gone;
+    for (const auto &p : *m)
+        if (isLyricsKey(p.first)) gone.push_back(p.first);
+    for (const auto &k : gone) m->erase(k);
+}
+
+/* ID3 can hold lyrics once per language, and TagLib's property map cannot: it
+ * turns two of them into something no player looks for, on an edit to the
+ * title. So in ID3 they go round the map, frame by frame. */
+struct Lyric { TagLib::ByteVector lang; TagLib::String desc, text; };
+
+std::vector<Lyric> id3Lyrics(TagLib::File *f)
+{
+    std::vector<Lyric> out;
+    TagLib::ID3v2::Tag *t = nullptr;
+    id3Version(f, &t);
+    if (!t) return out;
+    for (const auto *fr : t->frameList("USLT"))
+        if (auto *u = dynamic_cast<const TagLib::ID3v2::UnsynchronizedLyricsFrame *>(fr))
+            out.push_back({u->language(), u->description(), u->text()});
+    return out;
+}
+
+/* The one that is shown: the first with words in it. */
+int shownLyric(const std::vector<Lyric> &l)
+{
+    for (size_t i = 0; i < l.size(); i++)
+        if (!trim(l[i].text.to8Bit(true)).empty()) return (int)i;
+    return -1;
+}
+
+/* Everything about lyrics that a save does, in place of r.setProperties(m). */
+void setProperties(TagLib::FileRef &r, TagLib::PropertyMap m, std::vector<Lyric> had,
+                   const std::string &before, const std::string &after)
+{
+    const std::string text = trim(after);
+    const bool edited = before != after;
+    if (edited && text.empty()) { eraseLyrics(&m); had.clear(); }
+
+    if (!id3Version(r.file())) {
+        if (edited && !text.empty()) m.replace(lyricsKey(m), TagLib::StringList(ts(text)));
+        r.setProperties(m);
+        return;
+    }
+    if (edited && !text.empty()) {
+        const int at = shownLyric(had);
+        /* A language is compulsory, and nobody was asked for one. "eng" is what
+         * other taggers write, and some players show nothing else. */
+        if (at < 0) had.push_back({"eng", TagLib::String(), ts(text)});
+        else had[at].text = ts(text);
+    }
+    if (!had.empty()) eraseLyrics(&m);
+    r.setProperties(m);
+    TagLib::ID3v2::Tag *t = nullptr;
+    id3Version(r.file(), &t);
+    if (!t || had.empty()) return;
+    t->removeFrames("USLT");
+    for (const Lyric &l : had) {
+        auto *u = new TagLib::ID3v2::UnsynchronizedLyricsFrame(TagLib::String::UTF8);
+        u->setLanguage(l.lang);
+        u->setDescription(l.desc);
+        u->setText(l.text);
+        t->addFrame(u);
+    }
+}
+
 void fromProperties(const TagLib::PropertyMap &m, Tags *t)
 {
+    t->f[F_LYRICS] = unixLines(first(m, lyricsKey(m).toCString(true)));
     for (int i = 0; i < F_COUNT; i++) {
         if (!KEY[i]) continue;
         const auto it = m.find(KEY[i]);
@@ -284,7 +387,8 @@ void tagsFromAv(const AVFormatContext *fmt, const AVStream *audio, Tags *t)
     static const struct { const char *key; int f; } map[] = {
         {"title", F_TITLE}, {"artist", F_ARTIST}, {"album", F_ALBUM},
         {"album_artist", F_ALBUMARTIST}, {"track", F_TRACK}, {"disc", F_DISC},
-        {"date", F_DATE}, {"genre", F_GENRE}, {"composer", F_COMPOSER}, {"comment", F_COMMENT}};
+        {"date", F_DATE}, {"genre", F_GENRE}, {"composer", F_COMPOSER}, {"comment", F_COMMENT},
+        {"lyrics", F_LYRICS}};
     for (const AVDictionary *d : {(const AVDictionary *)fmt->metadata,
                                   (const AVDictionary *)audio->metadata})
         for (const auto &m : map)
@@ -304,6 +408,9 @@ void tagsFromAv(const AVFormatContext *fmt, const AVStream *audio, Tags *t)
 void fromFile(const TagLib::FileRef &r, Tags *t)
 {
     fromProperties(r.properties(), t);
+    const std::vector<Lyric> l = id3Lyrics(r.file());
+    const int shown = shownLyric(l);
+    if (shown >= 0) t->f[F_LYRICS] = unixLines(l[shown].text.to8Bit(true));
     const Pictures pics = r.complexProperties("PICTURE");
     const int at = coverIndex(pics);
     if (at >= 0) {
@@ -329,7 +436,7 @@ bool readBack(const std::string &p, Tags *t)
 const char *fieldName(int f)
 {
     static const char *n[F_COUNT] = {"title", "artist", "album", "album artist", "track", "track total",
-                                     "disc", "disc total", "date", "genre", "composer", "comment"};
+                                     "disc", "disc total", "date", "genre", "composer", "comment", "lyrics"};
     return f >= 0 && f < F_COUNT ? n[f] : "";
 }
 
@@ -393,7 +500,7 @@ bool saveTags(const std::string &p, const Tags &before, const Tags &after,
 
         TagLib::PropertyMap m = r.properties();
         applyFields(&m, before, after, shapeOf(r.file()));
-        r.setProperties(m);
+        setProperties(r, m, id3Lyrics(r.file()), before.f[F_LYRICS], after.f[F_LYRICS]);
         if (before.cover != after.cover)
             r.setComplexProperties("PICTURE", withCover(r.complexProperties("PICTURE"), after.cover));
         if (!saveRef(r)) { *err = "the tags would not write - is the disk full?"; return false; }
@@ -415,12 +522,14 @@ bool tagNewFile(const std::string &p, const std::string &source, const Tags &aft
 {
     TagLib::PropertyMap m;
     Pictures pics;
+    std::vector<Lyric> lyrics;
     Tags before;
     {
         TagLib::FileRef s = openRef(source, false);
         if (!s.isNull() && s.file()->isValid()) {
             m = s.properties();
             pics = s.complexProperties("PICTURE");
+            lyrics = id3Lyrics(s.file());
             /* Said by the encoder about the old file, and no longer true. */
             for (const char *k : {"ENCODER", "ENCODEDBY", "ENCODING", "ENCODERSETTINGS", "LENGTH"})
                 m.erase(k);
@@ -437,7 +546,9 @@ bool tagNewFile(const std::string &p, const std::string &source, const Tags &aft
         for (int i = 0; i < F_COUNT; i++)
             if (isList(i) && after.f[i].find(';') != std::string::npos) before.f[i] = "\x01";
         applyFields(&m, before, after, shapeOf(r.file()));
-        r.setProperties(m);
+        /* Under their usual name, whatever they were called before. */
+        eraseLyrics(&m);
+        setProperties(r, m, lyrics, "\x01", after.f[F_LYRICS]);
         const Pictures want = withCover(pics, after.cover);
         if (!want.isEmpty()) r.setComplexProperties("PICTURE", want);
         if (!saveRef(r)) { *err = "the tags would not write - is the disk full?"; return false; }

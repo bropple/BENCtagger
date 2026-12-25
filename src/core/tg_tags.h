@@ -26,6 +26,7 @@ enum Field {
     F_TRACK, F_TRACKS,              /* 3 of 12 */
     F_DISC, F_DISCS,
     F_DATE, F_GENRE, F_COMPOSER, F_COMMENT,
+    F_LYRICS,                       /* the only one with line breaks in it   */
     F_COUNT
 };
 const char *fieldName(int f);       /* "album artist" */
@@ -60,7 +61,7 @@ bool saveTags(const std::string &path, const Tags &before, const Tags &after,
               std::vector<std::string> *lost, std::string *err);
 
 /* The same onto a file this program just made, taking the rest of the tag -
- * lyrics, ratings, back covers - from `source`. Writes in place. */
+ * ratings, back covers, lyrics in a second language - from `source`. Writes in place. */
 bool tagNewFile(const std::string &path, const std::string &source, const Tags &after,
                 std::vector<std::string> *lost, std::string *err);
 

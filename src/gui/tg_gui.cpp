@@ -10,6 +10,7 @@
 #include "tg_icons.h"
 
 #include <cmath>
+#include <vector>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -467,24 +468,186 @@ static int field_erase_selection(tg_ui *ui, std::string &text)
 }
 
 /* Insert, replacing whatever was selected. Line breaks and tabs become
- * spaces, so a title copied out of a web page arrives as one line. */
-static int field_insert(tg_ui *ui, std::string &text, const char *s)
+ * spaces, so a title copied out of a web page arrives as one line - unless
+ * the box has lines, which keeps the breaks and as much as anyone pastes. */
+static int field_insert(tg_ui *ui, std::string &text, const char *s, bool lines)
 {
     int changed = field_erase_selection(ui, text);
     std::string add;
     for (int n; *s; s += n) {
         const int cp = tg_utf8_next(s, &n);
-        if (cp == '\n' || cp == '\t') { if (!add.empty() && add.back() != ' ') add += ' '; }
+        if (lines && cp == '\r') { if (s[1] != '\n') add += '\n'; }
+        else if (lines && cp == '\n') add += '\n';
+        else if (cp == '\n' || cp == '\t') { if (!add.empty() && add.back() != ' ') add += ' '; }
         else if (cp >= 32 && cp != 127 && cp != 0xFFFD) add.append(s, (size_t)n);
     }
-    while (!add.empty() && add.size() > 1 && add.back() == ' ') add.pop_back();
-    if (!add.empty() && text.size() + add.size() <= 8192) {
+    while (!lines && add.size() > 1 && add.back() == ' ') add.pop_back();
+    if (!add.empty() && text.size() + add.size() <= (lines ? 256u * 1024 : 8192u)) {
         text.insert((size_t)ui->caret, add);
         ui->caret += (int)add.size();
         changed = 1;
     }
     ui->anchor = ui->caret;
     return changed;
+}
+
+static bool field_pressed(int k) { return IsKeyPressed(k) || IsKeyPressedRepeat(k); }
+
+/* Shift keeps the anchor where it was and drags the selection along with the
+ * caret; without it the selection collapses. */
+static void field_move(tg_ui *ui, int to)
+{
+    ui->caret = to;
+    if (!IsKeyDown(KEY_LEFT_SHIFT) && !IsKeyDown(KEY_RIGHT_SHIFT)) ui->anchor = to;
+}
+
+static void field_menu_open(tg_ui *ui, int id, const std::string &text)
+{
+    static const char *items[] = {"cut", "copy", "paste", "-", "select all"};
+    ui->focus = id;
+    field_clamp(ui, text);
+    tg_menu_open(ui, GetMousePosition(), items, 5, TG_FIELD_MENU + id);
+}
+
+static int field_menu_answer(tg_ui *ui, int id, std::string &text, bool lines)
+{
+    int changed = 0;
+    /* Its own menu, answered here rather than by the window: a generic widget
+     * has no way to reach into the application's dispatcher, and the
+     * application has no business knowing what a text field's menu says. */
+    if (ui->menuOpen && ui->menuTag == TG_FIELD_MENU + id) {
+        int tag = 0;
+        const int pick = tg_menu_take(ui, &tag);
+        if (pick >= 0) {
+            int a, b;
+            field_range(ui, &a, &b);
+            switch (pick) {
+            case 0:
+                if (a != b) {
+                    SetClipboardText(text.substr(a, b - a).c_str());
+                    changed |= field_erase_selection(ui, text);
+                }
+                break;
+            case 1:
+                if (a != b) SetClipboardText(text.substr(a, b - a).c_str());
+                break;
+            case 2: {
+                const char *clip = GetClipboardText();
+                if (clip && *clip) changed |= field_insert(ui, text, clip, lines);
+                break;
+            }
+            case 4:
+                ui->anchor = 0;
+                ui->caret = (int)text.size();
+                break;
+            default: break;
+            }
+        }
+    }
+    return changed;
+}
+
+/* The keys that mean the same whether or not the box has lines. */
+static int field_keys(tg_ui *ui, std::string &text, bool lines)
+{
+    int changed = 0;
+    const bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) ||
+                      IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER);
+    const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+
+    /* After any movement: shift keeps the anchor where it was and drags
+     * the selection with the caret, and no shift collapses it. */
+    auto moved = [&](bool sh) { if (!sh) ui->anchor = ui->caret; };
+
+    if (ctrl) {
+        int a, b;
+        field_range(ui, &a, &b);
+
+        if (IsKeyPressed(KEY_A)) { ui->anchor = 0; ui->caret = (int)text.size(); }
+        if (IsKeyPressed(KEY_C) && a != b) SetClipboardText(text.substr(a, b - a).c_str());
+        if (IsKeyPressed(KEY_X) && a != b) {
+            SetClipboardText(text.substr(a, b - a).c_str());
+            changed |= field_erase_selection(ui, text);
+        }
+        if (IsKeyPressed(KEY_V)) {
+            const char *clip = GetClipboardText();
+            if (clip && *clip) changed |= field_insert(ui, text, clip, lines);
+        }
+
+        /* Word at a time. Over the run of separators first, then the run
+         * of word characters, which is where every other text box stops. */
+        if (field_pressed(KEY_LEFT)) {
+            while (ui->caret > 0 && !field_is_word(text[ui->caret - 1])) ui->caret--;
+            while (ui->caret > 0 && field_is_word(text[ui->caret - 1])) ui->caret--;
+            moved(shift);
+        }
+        if (field_pressed(KEY_RIGHT)) {
+            const int n = (int)text.size();
+            while (ui->caret < n && !field_is_word(text[ui->caret])) ui->caret++;
+            while (ui->caret < n && field_is_word(text[ui->caret])) ui->caret++;
+            moved(shift);
+        }
+    } else {
+        int ch;
+        while ((ch = GetCharPressed()) != 0) {
+            if (ch >= 32 && ch != 127)
+                changed |= field_insert(ui, text, tg_utf8_encode(ch).c_str(), lines);
+        }
+
+        if (field_pressed(KEY_LEFT)) {
+            int a, b;
+            field_range(ui, &a, &b);
+            /* A selection collapses to its near end rather than moving
+             * the caret one further, which is what every other text box
+             * does and what the hand expects. */
+            if (a != b && !shift) ui->caret = a;
+            else ui->caret = field_prev(text, ui->caret);
+            moved(shift);
+        }
+        if (field_pressed(KEY_RIGHT)) {
+            int a, b;
+            field_range(ui, &a, &b);
+            if (a != b && !shift) ui->caret = b;
+            else ui->caret = field_next(text, ui->caret);
+            moved(shift);
+        }
+        if (field_pressed(KEY_BACKSPACE)) {
+            if (!field_erase_selection(ui, text)) {
+                if (ui->caret > 0) {
+                    const int to = field_prev(text, ui->caret);
+                    text.erase((size_t)to, (size_t)(ui->caret - to));
+                    ui->caret = to;
+                    ui->anchor = ui->caret;
+                    changed = 1;
+                }
+            } else {
+                changed = 1;
+            }
+        }
+        if (field_pressed(KEY_DELETE)) {
+            if (!field_erase_selection(ui, text)) {
+                if (ui->caret < (int)text.size()) {
+                    text.erase((size_t)ui->caret, (size_t)(field_next(text, ui->caret) - ui->caret));
+                    changed = 1;
+                }
+            } else {
+                changed = 1;
+            }
+        }
+    }
+    return changed;
+}
+
+/* The word around a byte offset, or everything if that is not a word - which
+ * is what makes double-clicking a number or a bare filename select the lot. */
+static void field_word(tg_ui *ui, const std::string &text, int at)
+{
+    int a = at, b = at;
+    while (a > 0 && field_is_word(text[a - 1])) a--;
+    while (b < (int)text.size() && field_is_word(text[b])) b++;
+    if (a == b) { a = 0; b = (int)text.size(); }
+    ui->anchor = a;
+    ui->caret = b;
 }
 
 void tg_field_focus(tg_ui *ui, int id, const std::string &text)
@@ -547,15 +710,7 @@ int tg_field(tg_ui *ui, int id, Rectangle r, std::string &text, const char *hint
             const int at = field_caret_at(ui, text, left, m.x);
 
             if (tg_double_click(ui, 400000 + id)) {
-                /* The word under the pointer, or everything if that is not a
-                 * word - which is what makes double-clicking a number or a
-                 * bare filename select the lot. */
-                int a = at, b = at;
-                while (a > 0 && field_is_word(text[a - 1])) a--;
-                while (b < (int)text.size() && field_is_word(text[b])) b++;
-                if (a == b) { a = 0; b = (int)text.size(); }
-                ui->anchor = a;
-                ui->caret = b;
+                field_word(ui, text, at);
             } else {
                 ui->caret = ui->anchor = at;
                 ui->fieldDrag = 1;
@@ -573,141 +728,16 @@ int tg_field(tg_ui *ui, int id, Rectangle r, std::string &text, const char *hint
 
     if (hot && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && !tg_ui_blocked(ui)) {
         if (ui->focus != id) ui->fieldScroll = shift;
-        ui->focus = id;
-        field_clamp(ui, text);
-        static const char *items[] = {"cut", "copy", "paste", "-", "select all"};
-        tg_menu_open(ui, m, items, 5, TG_FIELD_MENU + id);
+        field_menu_open(ui, id, text);
     }
-
-    /* Its own menu, answered here rather than by the window: a generic widget
-     * has no way to reach into the application's dispatcher, and the
-     * application has no business knowing what a text field's menu says. */
-    if (ui->menuOpen && ui->menuTag == TG_FIELD_MENU + id) {
-        int tag = 0;
-        const int pick = tg_menu_take(ui, &tag);
-        if (pick >= 0) {
-            int a, b;
-            field_range(ui, &a, &b);
-            switch (pick) {
-            case 0:
-                if (a != b) {
-                    SetClipboardText(text.substr(a, b - a).c_str());
-                    changed |= field_erase_selection(ui, text);
-                }
-                break;
-            case 1:
-                if (a != b) SetClipboardText(text.substr(a, b - a).c_str());
-                break;
-            case 2: {
-                const char *clip = GetClipboardText();
-                if (clip && *clip) changed |= field_insert(ui, text, clip);
-                break;
-            }
-            case 4:
-                ui->anchor = 0;
-                ui->caret = (int)text.size();
-                break;
-            default: break;
-            }
-        }
-    }
+    changed |= field_menu_answer(ui, id, text, false);
 
     const int focused = ui->focus == id;
-
-    /* --- the keyboard --- */
-    const int caretWas = ui->caret;
-
     if (focused) {
-        const bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) ||
-                          IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER);
-        const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-
-        auto press = [](int k) { return IsKeyPressed(k) || IsKeyPressedRepeat(k); };
-
-        /* After any movement: shift keeps the anchor where it was and drags
-         * the selection with the caret, and no shift collapses it. */
-        auto moved = [&](bool sh) { if (!sh) ui->anchor = ui->caret; };
-
-        if (ctrl) {
-            int a, b;
-            field_range(ui, &a, &b);
-
-            if (IsKeyPressed(KEY_A)) { ui->anchor = 0; ui->caret = (int)text.size(); }
-            if (IsKeyPressed(KEY_C) && a != b) SetClipboardText(text.substr(a, b - a).c_str());
-            if (IsKeyPressed(KEY_X) && a != b) {
-                SetClipboardText(text.substr(a, b - a).c_str());
-                changed |= field_erase_selection(ui, text);
-            }
-            if (IsKeyPressed(KEY_V)) {
-                const char *clip = GetClipboardText();
-                if (clip && *clip) changed |= field_insert(ui, text, clip);
-            }
-
-            /* Word at a time. Over the run of separators first, then the run
-             * of word characters, which is where every other text box stops. */
-            if (press(KEY_LEFT)) {
-                while (ui->caret > 0 && !field_is_word(text[ui->caret - 1])) ui->caret--;
-                while (ui->caret > 0 && field_is_word(text[ui->caret - 1])) ui->caret--;
-                moved(shift);
-            }
-            if (press(KEY_RIGHT)) {
-                const int n = (int)text.size();
-                while (ui->caret < n && !field_is_word(text[ui->caret])) ui->caret++;
-                while (ui->caret < n && field_is_word(text[ui->caret])) ui->caret++;
-                moved(shift);
-            }
-        } else {
-            int ch;
-            while ((ch = GetCharPressed()) != 0) {
-                if (ch >= 32 && ch != 127)
-                    changed |= field_insert(ui, text, tg_utf8_encode(ch).c_str());
-            }
-
-            if (press(KEY_LEFT)) {
-                int a, b;
-                field_range(ui, &a, &b);
-                /* A selection collapses to its near end rather than moving
-                 * the caret one further, which is what every other text box
-                 * does and what the hand expects. */
-                if (a != b && !shift) ui->caret = a;
-                else ui->caret = field_prev(text, ui->caret);
-                moved(shift);
-            }
-            if (press(KEY_RIGHT)) {
-                int a, b;
-                field_range(ui, &a, &b);
-                if (a != b && !shift) ui->caret = b;
-                else ui->caret = field_next(text, ui->caret);
-                moved(shift);
-            }
-            if (press(KEY_HOME)) { ui->caret = 0; moved(shift); }
-            if (press(KEY_END)) { ui->caret = (int)text.size(); moved(shift); }
-
-            if (press(KEY_BACKSPACE)) {
-                if (!field_erase_selection(ui, text)) {
-                    if (ui->caret > 0) {
-                        const int to = field_prev(text, ui->caret);
-                        text.erase((size_t)to, (size_t)(ui->caret - to));
-                        ui->caret = to;
-                        ui->anchor = ui->caret;
-                        changed = 1;
-                    }
-                } else {
-                    changed = 1;
-                }
-            }
-            if (press(KEY_DELETE)) {
-                if (!field_erase_selection(ui, text)) {
-                    if (ui->caret < (int)text.size()) {
-                        text.erase((size_t)ui->caret, (size_t)(field_next(text, ui->caret) - ui->caret));
-                        changed = 1;
-                    }
-                } else {
-                    changed = 1;
-                }
-            }
-        }
-
+        const int caretWas = ui->caret;
+        changed |= field_keys(ui, text, false);
+        if (field_pressed(KEY_HOME)) field_move(ui, 0);
+        if (field_pressed(KEY_END)) field_move(ui, (int)text.size());
         field_clamp(ui, text);
         if (ui->caret != caretWas || changed) ui->caretLive = GetTime();
     }
@@ -748,6 +778,216 @@ int tg_field(tg_ui *ui, int id, Rectangle r, std::string &text, const char *hint
     }
 
     EndScissorMode();
+    return changed;
+}
+
+/* ------------------------------------------------------------------ *
+ * The same, with lines
+ * ------------------------------------------------------------------ */
+
+struct Row { int from, to; };       /* bytes; `to` excludes the line break */
+
+/* Where the lines fall. Broken at a space where there is one. Kept from frame
+ * to frame, because it only changes when the words or the box do. */
+static const std::vector<Row> &area_rows(const tg_ui *ui, const std::string &text, float w)
+{
+    static std::vector<Row> rows;
+    static std::string had;
+    static float hadW = -1;
+    if (w == hadW && text == had) return rows;
+    had = text;
+    hadW = w;
+    rows.clear();
+    const int n = (int)text.size();
+    int from = 0, space = -1;
+    float x = 0;
+    for (int i = 0; i < n;) {
+        if (text[i] == '\n') { rows.push_back({from, i}); from = ++i; space = -1; x = 0; continue; }
+        const int next = field_next(text, i);
+        const float cw = tg_measure(ui, TG_F_SMALL, text.substr(i, next - i).c_str(), 0.0f);
+        /* A space may hang over the edge; nobody can see it. */
+        if (x + cw > w && i > from && text[i] != ' ') {
+            const int cut = space > from ? space : i;
+            rows.push_back({from, cut});
+            from = cut;
+            space = -1;
+            x = tg_measure(ui, TG_F_SMALL, text.substr(from, i - from).c_str(), 0.0f);
+        }
+        x += cw;
+        i = next;
+        if (text[i - 1] == ' ') space = i;
+    }
+    rows.push_back({from, n});
+    return rows;
+}
+
+/* Tabs are left alone in the words and drawn as a space. */
+static std::string area_text(const std::string &text, int from, int to)
+{
+    std::string s = text.substr(from, to - from);
+    for (char &c : s) if (c == '\t') c = ' ';
+    return s;
+}
+
+int tg_area(tg_ui *ui, int id, Rectangle r, std::string &text, const char *hint, float *scroll)
+{
+    const float pad = 8, rowH = TG_F_SMALL + 4, bar = 10;
+    const float w = r.width - pad * 2 - bar;
+    const Vector2 m = GetMousePosition();
+    const int hot = !tg_ui_blocked(ui) && CheckCollisionPointRec(m, r);
+    const Rectangle track = {r.x + r.width - bar, r.y + 2, bar - 2, r.height - 4};
+    int changed = 0;
+    if (ui->focus == id) field_clamp(ui, text);
+
+    const std::vector<Row> *rows = &area_rows(ui, text, w);
+    auto most = [&] { return std::max(0.0f, rows->size() * rowH + pad * 2 - r.height); };
+    auto x_of = [&](const Row &q, int at) {
+        return tg_measure(ui, TG_F_SMALL, area_text(text, q.from, at).c_str(), 0.0f);
+    };
+    auto row_of = [&](int at) {
+        int lo = 0, hi = (int)rows->size() - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) / 2;
+            if ((*rows)[mid].from <= at) lo = mid; else hi = mid - 1;
+        }
+        return lo;
+    };
+    /* The nearest gap to x on a row. Not past the space a wrapped row ends in:
+     * that offset is the start of the next one. */
+    auto at_x = [&](int row, float x) {
+        const Row q = (*rows)[std::max(0, std::min((int)rows->size() - 1, row))];
+        const bool wrapped = q.to < (int)text.size() && text[q.to] != '\n';
+        int best = q.from;
+        float bestD = 1e9f, at = 0;
+        for (int i = q.from;; ) {
+            const float d = std::fabs(at - x);
+            if (d < bestD) { bestD = d; best = i; }
+            if (i >= q.to) break;
+            const int next = field_next(text, i);
+            if (wrapped && next >= q.to) break;
+            at += tg_measure(ui, TG_F_SMALL, area_text(text, i, next).c_str(), 0.0f);
+            i = next;
+        }
+        return best;
+    };
+    auto at_mouse = [&] {
+        return at_x((int)std::floor((m.y - r.y - pad + *scroll) / rowH), m.x - r.x - pad);
+    };
+
+    /* --- the mouse --- */
+    const bool overBar = hot && most() > 0 && m.x >= track.x;
+    if (hot && !overBar) tg_cursor(ui, MOUSE_CURSOR_IBEAM);
+    if (hot) *scroll -= GetMouseWheelMove() * rowH * 3;
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !tg_ui_blocked(ui)) {
+        if (overBar) {
+            ui->active = id;
+        } else if (hot) {
+            ui->focus = id;
+            const int at = at_mouse();
+            if (tg_double_click(ui, 400000 + id)) {
+                field_word(ui, text, at);
+            } else {
+                field_move(ui, at);
+                ui->fieldDrag = 1;
+            }
+            ui->caretLive = GetTime();
+        } else if (ui->focus == id) {
+            ui->focus = 0;
+            ui->fieldDrag = 0;
+        }
+    }
+    if (ui->active == id && IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+        *scroll = most() * (m.y - track.y) / track.height;
+    if (ui->fieldDrag && ui->focus == id) {
+        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+            /* Held past an edge, it keeps going. */
+            if (m.y < r.y) *scroll -= rowH * 0.5f;
+            if (m.y > r.y + r.height) *scroll += rowH * 0.5f;
+            *scroll = std::max(0.0f, std::min(most(), *scroll));
+            ui->caret = at_mouse();
+        } else {
+            ui->fieldDrag = 0;
+        }
+    }
+    if (hot && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+        if (ui->focus != id) ui->caret = ui->anchor = at_mouse();
+        field_menu_open(ui, id, text);
+    }
+    changed |= field_menu_answer(ui, id, text, true);
+
+    /* --- the keyboard --- */
+    const int focused = ui->focus == id;
+    if (focused) {
+        /* Up and down aim for the column they started from, so a short line on
+         * the way does not pull the caret in for good. */
+        static float column = -1;
+        const int caretWas = ui->caret;
+        changed |= field_keys(ui, text, true);
+        const bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) ||
+                          IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER);
+        if (!ctrl && (field_pressed(KEY_ENTER) || field_pressed(KEY_KP_ENTER)))
+            changed |= field_insert(ui, text, "\n", true);
+        if (changed) rows = &area_rows(ui, text, w);
+        field_clamp(ui, text);
+        if (ui->caret != caretWas || changed || ui->fieldDrag) column = -1;
+
+        int row = row_of(ui->caret);
+        const int page = std::max(1, (int)((r.height - pad * 2) / rowH) - 1);
+        const int by = field_pressed(KEY_UP) ? -1 : field_pressed(KEY_DOWN) ? 1 :
+                       field_pressed(KEY_PAGE_UP) ? -page : field_pressed(KEY_PAGE_DOWN) ? page : 0;
+        if (by) {
+            if (column < 0) column = x_of((*rows)[row], ui->caret);
+            const int to = row + by;
+            field_move(ui, to < 0 ? 0 : to >= (int)rows->size() ? (int)text.size() : at_x(to, column));
+        }
+        if (field_pressed(KEY_HOME)) { field_move(ui, ctrl ? 0 : (*rows)[row].from); column = -1; }
+        if (field_pressed(KEY_END)) { field_move(ui, ctrl ? (int)text.size() : at_x(row, 1e6f)); column = -1; }
+
+        if (ui->caret != caretWas || changed) {
+            ui->caretLive = GetTime();
+            row = row_of(ui->caret);
+            if (!ui->fieldDrag) {
+                *scroll = std::min(*scroll, row * rowH);
+                *scroll = std::max(*scroll, (row + 1) * rowH + pad * 2 - r.height);
+            }
+        }
+    }
+    *scroll = std::max(0.0f, std::min(most(), *scroll));
+
+    /* --- drawing --- */
+    tg_panel(r, TG_WELL, focused ? TG_ACCENT : TG_BORDER);
+    if (text.empty() && hint && !focused) {
+        tg_text(ui, TG_F_SMALL, hint, r.x + pad, r.y + pad, TG_EDGE);
+        return changed;
+    }
+    BeginScissorMode((int)r.x + 1, (int)r.y + 1, (int)r.width - 2, (int)r.height - 2);
+    int a = 0, b = 0;
+    if (focused) field_range(ui, &a, &b);
+    const int first = std::max(0, (int)((*scroll - pad) / rowH));
+    for (int i = first; i < (int)rows->size(); i++) {
+        const Row q = (*rows)[i];
+        const float y = r.y + pad + i * rowH - *scroll;
+        if (y > r.y + r.height) break;
+        if (a < b && a <= q.to && b > q.from) {
+            const float xa = x_of(q, std::max(a, q.from));
+            /* A selected line break shows, or an empty line would not. */
+            const float xb = x_of(q, std::min(b, q.to)) + (b > q.to ? 6 : 0);
+            DrawRectangleRec({r.x + pad + xa, y - 2, xb - xa, rowH},
+                             Color{TG_ACCENT.r, TG_ACCENT.g, TG_ACCENT.b, 90});
+        }
+        tg_text(ui, TG_F_SMALL, area_text(text, q.from, q.to).c_str(), r.x + pad, y, TG_TEXT);
+    }
+    if (focused && (ui->fieldDrag || GetTime() - ui->caretLive < 0.6 || std::fmod(GetTime(), 1.0) < 0.5)) {
+        const int row = row_of(ui->caret);
+        DrawRectangle((int)(r.x + pad + x_of((*rows)[row], ui->caret)),
+                      (int)(r.y + pad + row * rowH - *scroll), 1, TG_F_SMALL, TG_TEXT);
+    }
+    EndScissorMode();
+    if (most() > 0) {
+        const float h = std::max(24.0f, track.height * r.height / (most() + r.height));
+        DrawRectangleRec({track.x + 2, track.y + (track.height - h) * *scroll / most(), 5, h},
+                         overBar || ui->active == id ? TG_ACCENT : TG_EDGE);
+    }
     return changed;
 }
 

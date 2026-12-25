@@ -19,6 +19,7 @@
 #include <mpegfile.h>
 #include <tpropertymap.h>
 #include <tvariant.h>
+#include <unsynchronizedlyricsframe.h>
 
 #include <chrono>
 #include <cmath>
@@ -70,7 +71,8 @@ static Tags full(const CoverPtr &cover)
 {
     Tags t;
     t.f = {"Jóga; or not", "Björk; 坂本龍一", "Homogénic", "Various", "3", "12", "1", "2",
-           "1997", "Electronic", "Björk", "Привет — “ok”"};
+           "1997", "Electronic", "Björk", "Привет — “ok”",
+           "[00:01.00] All these accidents\nthat happen\n\n  follow the dot\n坂本 — “ok”"};
     t.cover = cover;
     return t;
 }
@@ -225,6 +227,87 @@ static void testKept()
         fs::remove(link);
     }
 #endif
+}
+
+/* The words, wherever a file keeps them. */
+static void testLyrics()
+{
+    printf("lyrics\n");
+    std::string err;
+    AudioInfo a;
+    Tags was, now;
+    using Uslt = TagLib::ID3v2::UnsynchronizedLyricsFrame;
+    auto frames = [](const std::string &p) {
+        TagLib::MPEG::File f(p.c_str());
+        std::string s;
+        for (const auto *x : f.ID3v2Tag(true)->frameList("USLT")) {
+            const auto *u = dynamic_cast<const Uslt *>(x);
+            s += std::string(u->language().data(), 3) + "/" + u->description().to8Bit(true) + "/" + u->text().to8Bit(true) + ";";
+        }
+        return s;
+    };
+    for (const char *f : {"t.mp3", "v24.mp3"}) {
+        if (!have(f)) continue;
+        const std::string p = work(f);
+        {
+            TagLib::MPEG::File m(p.c_str());
+            const char *in[][3] = {{"eng", "", "one\r\ntwo\rthree"}, {"jpn", "", "さん"}, {"eng", "notes", "n"}};
+            for (const auto &x : in) {
+                auto *u = new Uslt(TagLib::String::UTF8);
+                u->setLanguage(x[0]);
+                u->setDescription(x[1]);
+                u->setText(TagLib::String(x[2], TagLib::String::UTF8));
+                m.ID3v2Tag(true)->addFrame(u);
+            }
+            m.save();
+        }
+        const std::string before = frames(p);
+        readTrack(p, &a, &was, &err);
+        CHECK(was.f[F_LYRICS] == "one\ntwo\nthree", "%s: read '%s'", f, was.f[F_LYRICS].c_str());
+        Tags t = was;
+        t.f[F_TITLE] = "New";
+        CHECK(saveTags(p, was, t, nullptr, &err), "%s", err.c_str());
+        CHECK(frames(p) == before, "%s: a new title changed the lyrics to %s", f, frames(p).c_str());
+        was = t;
+        t.f[F_LYRICS] = "four\nfive";
+        CHECK(saveTags(p, was, t, nullptr, &err), "%s", err.c_str());
+        CHECK(frames(p) == "eng//four\nfive;jpn//さん;eng/notes/n;", "%s: %s", f, frames(p).c_str());
+        CHECK(convert(p, g_dir + "/again.mp3", FMT_MP3, Q_GOOD, t, nullptr, nullptr, &err), "%s", err.c_str());
+        CHECK(frames(g_dir + "/again.mp3") == frames(p), "%s: converted: %s", f, frames(g_dir + "/again.mp3").c_str());
+        std::vector<std::string> lost;
+        was = t;
+        t.f[F_LYRICS].clear();
+        CHECK(saveTags(p, was, t, &lost, &err) && lost.empty() && frames(p).empty(), "%s: not cleared: %s", f, frames(p).c_str());
+        t.f[F_LYRICS] = "fresh";
+        was.f[F_LYRICS].clear();
+        CHECK(saveTags(p, was, t, &lost, &err) && frames(p) == "eng//fresh;", "%s: %s", f, frames(p).c_str());
+    }
+    /* Under the other name: read there, written back there, and moved to the
+     * usual one in a new file. */
+    if (have("t.flac")) {
+        const std::string p = work("t.flac"), mp3 = g_dir + "/other.mp3", m4a = g_dir + "/other.m4a";
+        { TagLib::FileRef r(p.c_str()); TagLib::PropertyMap m; m["UNSYNCEDLYRICS"] = TagLib::StringList("la\nla"); r.setProperties(m); r.save(); }
+        readTrack(p, &a, &was, &err);
+        CHECK(was.f[F_LYRICS] == "la\nla", "UNSYNCEDLYRICS: '%s'", was.f[F_LYRICS].c_str());
+        CHECK(convert(p, mp3, FMT_MP3, Q_GOOD, was, nullptr, nullptr, &err) && frames(mp3) == "eng//la\nla;", "to mp3: %s", frames(mp3).c_str());
+        CHECK(convert(p, m4a, FMT_M4A, Q_GOOD, was, nullptr, nullptr, &err), "%s", err.c_str());
+        { TagLib::FileRef r(m4a.c_str()); CHECK(r.properties()["LYRICS"].front() == "la\nla", "to m4a"); }
+        Tags t = was;
+        t.f[F_LYRICS] = "da";
+        CHECK(saveTags(p, was, t, nullptr, &err), "%s", err.c_str());
+        TagLib::FileRef r(p.c_str());
+        const TagLib::PropertyMap m = r.properties();
+        CHECK(m["UNSYNCEDLYRICS"].front() == "da" && !m.contains("LYRICS"), "written under another name");
+    }
+    /* A long one. */
+    if (have("t.mp3")) {
+        const std::string p = work("t.mp3");
+        readTrack(p, &a, &was, &err);
+        Tags t = was;
+        for (int i = 0; i < 4000; i++) t.f[F_LYRICS] += "строка\n";
+        CHECK(saveTags(p, was, t, nullptr, &err) && readTrack(p, &a, &now, &err), "%s", err.c_str());
+        CHECK(now.f[F_LYRICS].size() + 1 == t.f[F_LYRICS].size(), "long lyrics: %d of %d", (int)now.f[F_LYRICS].size(), (int)t.f[F_LYRICS].size());
+    }
 }
 
 /* The quad as a Targa, made here because the ones ImageMagick writes depend on
@@ -444,6 +527,7 @@ int main()
     testNames();
     testTagging();
     testKept();
+    testLyrics();
     testPictures();
     testConvert();
     fs::remove_all(g_dir);

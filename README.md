@@ -41,6 +41,8 @@ make
 * Click the cover to crop it: drag to move, scroll or **+** and **-** to zoom,
   **Enter** to keep. Until you save, the whole picture is still there to crop
   again.
+* **LYRICS**, or **Ctrl+L**, has the words, with line breaks. Paste them in or
+  type; timed ones (`[00:12.00] ...`) are kept as typed.
 * **AS IS** writes the tags into the file you opened. The sound is not
   re-encoded; it is the same bytes afterwards.
 * **MP3, M4A, OGG, OPUS, FLAC, WAV** make a new file beside it, tags included.
@@ -54,8 +56,8 @@ One file at a time. Folders are next.
 
 * The original is replaced in one step, and only after the new copy has been
   read back. If anything goes wrong, the file you had is the file you have.
-* Only what you changed is written. Lyrics, ratings, replay gain, back covers
-  and tags nobody has heard of stay where they were.
+* Only what you changed is written. Ratings, replay gain, back covers, lyrics in
+  a second language and tags nobody has heard of stay where they were.
 * If a format cannot hold something as typed, it says which field.
 * MP3s get ID3v2.3, which everything reads, unless they already had 2.4.
 

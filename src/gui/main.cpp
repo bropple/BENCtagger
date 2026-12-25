@@ -6,7 +6,7 @@
  *   +----------------+---------------------------------+
  *   | cover art      | title                           |
  *   |                | artist, album ...               |
- *   | facts          | comment                         |
+ *   | facts          | comment            (or: lyrics) |
  *   +----------------+---------------------------------+
  *   | save as: AS IS  MP3  M4A  ...            S. Tarr |
  *   +--------------------------------------------------+
@@ -109,6 +109,8 @@ struct App {
     std::vector<Tags> undo, redo;
     int lastEdit = 0;               /* which field, so typing is one step    */
     double lastEditAt = -10;
+    bool lyrics = false;            /* the lyrics are up, not the fields      */
+    float lyricsScroll = 0;
 
     int format = -1;                /* -1 is the file itself                 */
     int quality = Q_GOOD;
@@ -176,6 +178,7 @@ void load(App &a, const std::string &p)
     Tags t;
     std::string err;
     if (!readTrack(p, &info, &t, &err)) { say(a, err, MOOD_SORRY); return; }
+    if (p != a.path) a.lyricsScroll = 0;
     a.open = true;
     a.path = p;
     a.info = info;
@@ -358,6 +361,10 @@ void step(App &a, std::vector<Tags> &from, std::vector<Tags> &to)
     to.push_back(a.now);
     a.now = from.back();
     from.pop_back();
+    /* Show whichever side it happened on. */
+    const Tags &was = to.back();
+    const bool words = a.now.f[F_LYRICS] != was.f[F_LYRICS];
+    if (a.now.f != was.f && words != a.lyrics) { a.lyrics = words; a.ui.focus = 0; }
     a.lastEdit = 0;
 }
 
@@ -538,14 +545,65 @@ void coverPane(App &a, Rectangle r)
 
 enum { FIELD_ID = 100 };
 
+void showLyrics(App &a, bool on)
+{
+    a.lyrics = on;
+    a.ui.focus = 0;
+    if (!on) return;
+    /* Ready to type, from the top and with nothing selected: Tab's way of
+     * selecting everything would put a whole song one key from gone. */
+    a.ui.focus = FIELD_ID + F_LYRICS;
+    a.ui.caret = a.ui.anchor = 0;
+    a.ui.caretLive = GetTime();
+    a.lyricsScroll = 0;
+}
+
 void fieldsPane(App &a, Rectangle r)
 {
+    const Tags was = a.now;
+    int edited = 0;
+    auto remember = [&] {
+        if (!edited) return;
+        /* A burst of typing in one field is one thing to undo. */
+        if (edited != a.lastEdit || GetTime() - a.lastEditAt > 1.5) pushUndo(a, was);
+        a.lastEdit = edited;
+        a.lastEditAt = GetTime();
+    };
+
+    float tx = r.x + 6;
+    for (int i = 0; i < 2; i++) {
+        bool changed = false;
+        for (int f = 0; f < F_COUNT; f++)
+            if ((f == F_LYRICS) == (i == 1)) changed |= a.now.f[f] != a.disk.f[f];
+        const std::string label = std::string(changed ? "* " : "") + (i ? "LYRICS" : "TAGS");
+        const float w = tg_measure(&a.ui, TG_F_SMALL, label.c_str(), 1) + 24;
+        const Rectangle b = {tx, r.y + 8, w, 26};
+        if (tg_toggle(&a.ui, 31 + i, b, label.c_str(), a.lyrics == (i == 1))) showLyrics(a, i == 1);
+        if (!tg_ui_blocked(&a.ui) && CheckCollisionPointRec(GetMousePosition(), b))
+            tg_tip(&a.ui, "%s", i ? "the words (Ctrl+L)" : "title, artist and the rest (Ctrl+L)");
+        tx += w + 5;
+    }
+    {
+        const std::string &t = a.now.f[F_LYRICS];
+        const int n = t.empty() ? 0 : 1 + (int)std::count(t.begin(), t.end(), '\n');
+        const std::string s = n ? fmtStr("%d line%s of lyrics", n, n == 1 ? "" : "s") : "no lyrics";
+        tg_text(&a.ui, TG_F_TINY, s.c_str(), r.x + r.width - 12 - tg_measure(&a.ui, TG_F_TINY, s.c_str(), 0),
+                r.y + 15, TG_DIM);
+    }
+    r.y += 34;
+    r.height -= 34;
+    if (a.lyrics) {
+        if (tg_area(&a.ui, FIELD_ID + F_LYRICS, {r.x + 6, r.y + 8, r.width - 18, r.height - 18},
+                    a.now.f[F_LYRICS], "Type the words, or paste them.", &a.lyricsScroll))
+            edited = FIELD_ID + F_LYRICS;
+        remember();
+        return;
+    }
+
     /* Gaps shrink before anything else does, so the smallest window still has
      * every field in it. */
     const float rowH = std::max(46.0f, std::min(56.0f, (r.height - 14) / 7));
     float y = r.y + 8;
-    const Tags was = a.now;
-    int edited = 0;
 
     auto field = [&](int f, float x, float w, const char *label, const char *hint) {
         tg_text_spaced(&a.ui, TG_F_TINY, label, x, y, a.now.f[f] != a.disk.f[f] ? TG_AMBER : TG_DIM);
@@ -579,12 +637,7 @@ void fieldsPane(App &a, Rectangle r)
     y += rowH;
     field(F_COMMENT, x, w, "COMMENT", nullptr);
 
-    if (edited) {
-        /* A burst of typing in one field is one thing to undo. */
-        if (edited != a.lastEdit || GetTime() - a.lastEditAt > 1.5) pushUndo(a, was);
-        a.lastEdit = edited;
-        a.lastEditAt = GetTime();
-    }
+    remember();
 }
 
 void savePane(App &a, Rectangle r)
@@ -833,7 +886,7 @@ void aboutModal(App &a, Texture2D logo)
         y += 40;
         const char *lines[] = {"Titles, artists and a picture, on any song.", "",
                                "Tab         next field", "Ctrl+O      open", "Ctrl+S      save",
-                               "Ctrl+Z      undo", "", "S. Tarr is BENCO's audio/visual person.",
+                               "Ctrl+Z      undo", "Ctrl+L      lyrics", "", "S. Tarr is BENCO's audio/visual person.",
                                "They label things. The things stay labelled."};
         for (const char *l : lines) { tg_text(&a.ui, TG_F_SMALL, l, lx, y, TG_DIM); y += 20; }
         return;
@@ -881,8 +934,12 @@ void keys(App &a)
     if (ctrl && IsKeyPressed(KEY_S)) save(a);
     if (ctrl && press(KEY_Z)) { if (shift) step(a, a.redo, a.undo); else step(a, a.undo, a.redo); }
     if (ctrl && press(KEY_Y)) step(a, a.redo, a.undo);
-    if (IsKeyPressed(KEY_ESCAPE) || (IsKeyPressed(KEY_ENTER) && a.ui.focus)) a.ui.focus = 0;
-    if (press(KEY_TAB)) {
+    if (ctrl && IsKeyPressed(KEY_L)) showLyrics(a, !a.lyrics);
+    if (IsKeyPressed(KEY_ESCAPE) || (IsKeyPressed(KEY_ENTER) && a.ui.focus && !a.lyrics)) a.ui.focus = 0;
+    if (press(KEY_TAB) && a.lyrics) {
+        a.ui.focus = FIELD_ID + F_LYRICS;
+    } else if (press(KEY_TAB)) {
+        enum { F_COUNT = F_LYRICS };   /* the ones with a box of their own here */
         int f = a.ui.focus - FIELD_ID;
         if (f < 0 || f >= F_COUNT) f = shift ? F_COUNT - 1 : 0;
         else f = (f + (shift ? F_COUNT - 1 : 1)) % F_COUNT;

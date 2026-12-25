@@ -204,6 +204,10 @@ void tg_field_focus(tg_ui *ui, int id, const std::string &text);
 int tg_field(tg_ui *ui, int id, Rectangle r, std::string &text, const char *hint,
              int keepEnd = 0);
 
+/* The same for text with line breaks in it, wrapped to the box. The caller
+ * keeps how far down it is scrolled. */
+int tg_area(tg_ui *ui, int id, Rectangle r, std::string &text, const char *hint, float *scroll);
+
 void tg_progress(Rectangle r, float frac, Color fill);
 
 /* ------------------------------------------------------------------ *
